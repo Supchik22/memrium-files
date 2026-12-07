@@ -12,6 +12,23 @@ pub fn is_recent(p: &Path) -> bool {
     p.as_os_str() == RECENT
 }
 
+/// The pseudo folders of the files with a tag: `tag:Red`.
+pub const TAG_PREFIX: &str = "tag:";
+
+/// The tag a pseudo folder shows the files of.
+pub fn tag_of(p: &Path) -> Option<&str> {
+    p.to_str()?.strip_prefix(TAG_PREFIX)
+}
+
+pub fn tag_place(tag: &str) -> PathBuf {
+    PathBuf::from(format!("{TAG_PREFIX}{tag}"))
+}
+
+/// The files (and folders) that have tag `tag` now.
+pub fn tag_entries(tag: &str) -> Vec<Entry> {
+    fsops::tagged(Some(tag)).0.iter().filter_map(|p| entry_of(p)).collect()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bookmark {
     pub path: PathBuf,

@@ -130,6 +130,18 @@ pub fn make(e: &Entry) -> Preview {
     }
     p.facts.push(("Size".into(), fsops::human_size(e.size)));
     match e.kind {
+        // a saved icon document: the icon in four looks side by side
+        Kind::Image if memrium_de::thumbs::is_memicon(&e.path) => {
+            use memrium_de::icondoc::Appearance;
+            if let Ok(doc) = memrium_de::icondoc::load(&e.path) {
+                p.facts.push(("Icon".into(), doc.name.clone()));
+                p.facts.push(("Layers".into(), doc.nodes.len().to_string()));
+            }
+            // (only the looks that are the document's own: the clear and tinted ones are drawn over the wallpaper and in the
+            // desktop's accent, so on their own they only look washed out)
+            let looks = [Appearance::Default, Appearance::Dark];
+            p.pic = memrium_de::thumbs::memicon_looks(&e.path, &looks, 384).map(|i| pic_of(image::DynamicImage::ImageRgba8(i)));
+        }
         Kind::Image => {
             if let Ok((w, h)) = image::image_dimensions(&e.path) {
                 p.facts.push(("Dimensions".into(), format!("{w} × {h}")));
@@ -148,6 +160,45 @@ pub fn make(e: &Entry) -> Preview {
                 pic_of(i)
             });
         }
+        _ if e.name.to_lowercase().ends_with(".pdf") => {
+            if let Some((img, pages)) = memrium_de::thumbs::pdf_page(&e.path) {
+                p.facts.push(("Pages".into(), pages.to_string()));
+                p.pic = Some(pic_of(image::DynamicImage::ImageRgba8(img)));
+            }
+        }
+        Kind::Archive if memrium_de::archive::is_archive(&e.path) => {
+            if let Ok(list) = memrium_de::archive::list(&e.path) {
+                let files = list.iter().filter(|x| !x.is_dir).count();
+                let bytes: u64 = list.iter().map(|x| x.size).sum();
+                p.facts.push(("Contains".into(), chebrium::i18n::trf("{} folders, {} files", &[(list.len() - files).to_string(), files.to_string()])));
+                p.facts.push(("Unpacked".into(), fsops::human_size(bytes)));
+                let mut lines: Vec<String> = list.iter().take(TEXT_LINES).map(|x| if x.is_dir { format!("{}", x.path) } else { format!("{}    {}", x.path, fsops::human_size(x.size)) }).collect();
+                if list.len() > TEXT_LINES {
+                    lines.push("…".into());
+                }
+                p.text = Some(lines);
+            }
+        }
+        _ if memrium_de::quickmore::is_font(&e.path) => {
+            if let Some((img, facts)) = memrium_de::quickmore::font_sample(&e.path) {
+                p.facts.extend(facts);
+                p.pic = Some(pic_of(image::DynamicImage::ImageRgba8(img)));
+            }
+        }
+        _ if memrium_de::quickmore::is_model(&e.path) => {
+            if let Some((img, facts)) = memrium_de::quickmore::model_picture(&e.path) {
+                p.facts.extend(facts);
+                p.pic = Some(pic_of(image::DynamicImage::ImageRgba8(img)));
+            }
+        }
+        _ if memrium_de::quickmore::is_document(&e.path) => {
+            if let Some(mut lines) = memrium_de::quickmore::document_text(&e.path, TEXT_LINES) {
+                if lines.len() >= TEXT_LINES {
+                    lines.push("…".into());
+                }
+                p.text = Some(lines);
+            }
+        }
         _ if is_text(e) => {
             let mut buf = vec![0u8; TEXT_BYTES];
             let n = std::fs::File::open(&e.path).and_then(|mut f| std::io::Read::read(&mut f, &mut buf)).unwrap_or(0);
@@ -162,7 +213,8 @@ pub fn make(e: &Entry) -> Preview {
         _ => {}
     }
     let mime = memrium_de::mimeapps::mime_of(&e.path);
-    p.facts.push(("Type".into(), memrium_de::mimeapps::describe(&mime)));
+    let kind = if memrium_de::thumbs::is_memicon(&e.path) { "Icon document".to_string() } else { memrium_de::mimeapps::describe(&mime) };
+    p.facts.push(("Type".into(), kind));
     p
 }
 

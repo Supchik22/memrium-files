@@ -1,9 +1,12 @@
-//! The Dolphin layout (KDE's file manager) drawn the Chebrium way: a toolbar of pills (back/forward, the view modes, a
-//! location bar of breadcrumbs that turns into a field on a click, search, the Information panel, the menu) over the
-//! glass; a floating glass Places panel with its sections; the list on a paper sheet with the toolkit's rounded
-//! selection; a status bar with the zoom slider and the free space of the disk; the Information panel (F11) with a
-//! preview and the details of the selection.
+//! The Dolphin layout (KDE's file manager) in Finder's clothes. The contents are Dolphin's: a toolbar with the way
+//! up/back/forward, the view modes, a location bar of breadcrumbs that turns into a field on a click, search, the
+//! Information panel; Places with their sections and the disks with how full they are; a status bar with the zoom slider
+//! and the free space; the Information panel (F11) with a preview and the details of the selection. The skeleton is
+//! Finder's: the Places card runs the whole height with the window's buttons on it, and the toolbar is the top row of the
+//! paper sheet beside it, so the buttons are part of the title bar. The ≡ menu is only drawn when the desktop has no menu
+//! bar to hold it: with a menu bar the same entries are its File/Edit/View/Go menus, and the toolbar frees the room.
 
+use crate::view::{SIDE_GAP, SIDE_HEAD, SIDE_ICON, SIDE_ROW, SIDE_STEP, SIDE_TEXT};
 use crate::view::Lay;
 use crate::FilesApp;
 use chebrium::app::Host;
@@ -15,7 +18,9 @@ use memrium_de::files::{cmd, ViewMode};
 use memrium_de::fsops;
 use std::path::PathBuf;
 
-pub const TOOL_H: f32 = 46.0;
+pub const TOOL_H: f32 = 52.0;
+/// The header bar above the toolbar (the window's buttons and the menus), when it is a row of its own.
+pub const HEADER_H: f32 = 38.0;
 pub const STATUS_H: f32 = 32.0;
 pub const INFO_W: f32 = 260.0;
 pub const FIND_H: f32 = 42.0;
@@ -32,19 +37,23 @@ pub fn paper(dark: bool) -> ([f32; 3], f32) {
 pub fn backgrounds(ui: &mut Ui<'_>, l: &Lay) {
     let (ink, dark) = (ui.ink, ui.dark);
     let (rgb, a) = paper(dark);
-    // the toolbar and the Places panel stay on the window's glass; the view (search bar, header, list, status) is paper
-    let x0 = l.list[0];
-    let x1 = l.list[0] + l.list[2];
-    let y0 = l.tabs[1] + l.tabs[3];
-    ui.fill([x0, y0, l.w - x0, l.status[1] + l.status[3] - y0], 0.0, rgb, a);
+    // one sheet of paper from the Places card to the window's edges, full height: the toolbar row, the tabs, the list and
+    // the status bar all lie on it (the window's glass shows around the card)
+    let x0 = l.side[2];
+    ui.fill([x0, 0.0, l.w - x0, l.h], 0.0, rgb, a);
+    // the header bar is a band of its own over the paper, with a hairline under it
+    if l.header[3] > 0.0 {
+        ui.fill(l.header, 0.0, ink, if dark { 0.05 } else { 0.035 });
+        ui.fill([l.header[0], l.header[1] + l.header[3] - 1.0, l.header[2], 1.0], 0.0, ink, 0.08);
+    }
     if l.info[2] > 0.0 {
-        ui.fill([x1, y0 + 12.0, 1.0, l.info[3] - 24.0], 0.0, ink, 0.08);
+        ui.fill([l.info[0], l.info[1] + 12.0, 1.0, l.info[3] - 24.0], 0.0, ink, 0.08);
     }
     // the floating glass card of the Places panel
     if l.side[2] > 0.0 {
-        let card = [l.side[0] + 8.0, l.side[1] + 4.0, l.side[2] - 16.0, l.side[3] - 12.0];
-        ui.fill(card, 16.0, rgb, if dark { 0.06 } else { 0.42 });
-        ui.fill([card[0] + 12.0, card[1], card[2] - 24.0, 1.0], 0.0, [1.0; 3], if dark { 0.05 } else { 0.5 });
+        let card = [8.0, 8.0, l.side[2] - 16.0, l.h - 16.0];
+        ui.fill(card, 18.0, rgb, if dark { 0.06 } else { 0.42 });
+        ui.fill([card[0], card[1], card[2], 1.0], 0.0, [1.0; 3], if dark { 0.05 } else { 0.5 });
     }
 }
 
@@ -76,83 +85,187 @@ fn tool(ui: &mut Ui<'_>, r: [f32; 4], glyph: &str, enabled: bool, on: bool, key:
     hov && ui.click
 }
 
+/// Size of a toolbar button and of the pill around a group of them.
+const BTN: f32 = 30.0;
+
+/// The width of a pill holding `n` buttons.
+fn pill_w(n: usize) -> f32 {
+    n as f32 * (BTN + 1.0) + 1.0
+}
+
+/// The narrowest the location bar may get before the toolbar drops a button.
+const LOC_MIN: f32 = 150.0;
+
+const GAP: f32 = 10.0;
+
+/// What a toolbar `avail` px wide (between its two ends) shows besides the navigation and the location bar, from the most
+/// to the least: (the menu names in the header, the number of view-mode buttons (all four, or one that opens a menu),
+/// whether the Information button fits). `names_w` is the width of the menu names (0: none to show, a menu bar holds
+/// them); without room for the names the ≡ button holds the menus. The location bar gets what is left, at least
+/// `LOC_MIN` unless nothing more can go.
+fn toolbar_plan(avail: f32, names_w: f32, bar: bool) -> (bool, usize, bool) {
+    let fixed = |names: bool, views: usize, info: bool| {
+        // the ≡ button is only there with no menu bar and no names
+        let menu = !bar && !names;
+        let n = if names { names_w + GAP } else { 0.0 };
+        n + pill_w(3) + GAP + pill_w(views) + 2.0 * GAP + pill_w(1 + info as usize + menu as usize)
+    };
+    let have = names_w > 0.0;
+    [(have, 4, true), (have, 1, true), (have, 1, false), (false, 4, true), (false, 1, true), (false, 1, false)]
+        .into_iter()
+        .find(|&(n, v, i)| avail - fixed(n, v, i) >= LOC_MIN)
+        .unwrap_or((false, 1, false))
+}
+
+struct Tool {
+    glyph: &'static str,
+    enabled: bool,
+    on: bool,
+    key: u64,
+}
+
+impl Tool {
+    fn new(glyph: &'static str, enabled: bool, on: bool, key: u64) -> Tool {
+        Tool { glyph, enabled, on, key }
+    }
+}
+
+/// A pill of round buttons whose first one is at `x`; the index of the one pressed. `used` is set when the pointer is on
+/// the pill (a press there must not move the window).
+fn tool_pill(ui: &mut Ui<'_>, x: f32, by: f32, tools: &[Tool], used: &mut bool) -> Option<usize> {
+    let r = [x - 1.0, by - 1.0, pill_w(tools.len()), BTN + 2.0];
+    pill(ui, r);
+    *used |= ui.hit(r);
+    let mut pressed = None;
+    for (i, t) in tools.iter().enumerate() {
+        let b = [x + i as f32 * (BTN + 1.0), by, BTN, BTN];
+        if tool(ui, b, t.glyph, t.enabled, t.on, t.key) {
+            pressed = Some(i);
+        }
+    }
+    pressed
+}
+
 impl FilesApp {
+    /// The toolbar: the top row of the paper sheet, which is also the window's title bar (its buttons are drawn over it
+    /// and its bare parts move the window). Left to right: the menus (File Edit View Go Settings), up/back/forward, the
+    /// view modes, the location bar, and search, the Information panel and the ≡ menu. A narrow window drops the view
+    /// modes to one button with a menu, then the Information button, then the menu names (the ≡ takes the menus); a desktop
+    /// with a menu bar has neither the names nor the ≡.
     pub fn dolphin_toolbar(&mut self, ui: &mut Ui<'_>, l: &Lay, host: &mut Host) {
-        let ink = ui.ink;
         let room = chrome::button_room(host);
-        let cy = TOOL_H / 2.0;
-        let bh = 30.0;
-        let by = cy - bh / 2.0;
-        let mut x = room[0] + 10.0;
-        pill(ui, [x - 1.0, by - 1.0, 2.0 * bh + 4.0, bh + 2.0]);
+        let hdr = l.header[3];
+        let by = hdr + (TOOL_H - BTN) / 2.0;
+        // the ends: right of the Places card (the window's buttons sit on it), or clear of them when it is hidden
+        let left = if l.side[2] > 0.0 { l.side[2] + 14.0 } else { room[0] + 12.0 };
+        let right = l.w - room[1] - 14.0;
+        // the menus: the desktop's bar shows them (the shell's, Plasma's global menu), else their names sit in this header
+        // (a file dialog has none), else the ≡ button below holds them
+        let elsewhere = host.menu_bar || self.global_menu;
+        let menus = if self.chooser.is_none() && !elsewhere { crate::actions::bar_menus(self) } else { Vec::new() };
+        // with a header bar of its own the menus are there; the toolbar has none to place, and no ≡ either
+        let names_w = if hdr > 0.0 { 0.0 } else { chrome::menu_names_width(ui, &menus) };
+        let (names, views, info) = toolbar_plan(right - left, names_w, elsewhere || hdr > 0.0);
+        let menu = !elsewhere && !names && hdr == 0.0;
         let mut used = false;
-        let hit = |ui: &Ui<'_>, r: [f32; 4]| ui.hit(r);
-        let b = [x, by, bh, bh];
-        used |= hit(ui, b);
-        if tool(ui, b, "arrow-left", self.can_back(), false, 47_001) {
-            self.go_back();
+        let mut head_used = false;
+        let mut x = left;
+        if hdr > 0.0 {
+            let w = chrome::header_menus(ui, host, &menus, left, hdr / 2.0, (right - left).max(0.0));
+            head_used = ui.hit([left, 0.0, w, hdr]);
+        } else if names {
+            let w = chrome::header_menus(ui, host, &menus, x, TOOL_H / 2.0, names_w + 1.0);
+            used |= ui.hit([x, 0.0, w, TOOL_H]);
+            x += w + GAP;
+        } else {
+            // (this also closes a menu left open when the window got too narrow for the names)
+            chrome::header_menus(ui, host, &[], x, TOOL_H / 2.0, 0.0);
         }
-        x += bh + 2.0;
-        let b = [x, by, bh, bh];
-        used |= hit(ui, b);
-        if tool(ui, b, "arrow-right", self.can_forward(), false, 47_002) {
-            self.go_forward();
+
+        // up, back, forward
+        let nav = [Tool::new("arrow-up", self.can_up(), false, 47_000), Tool::new("arrow-left", self.can_back(), false, 47_001), Tool::new("arrow-right", self.can_forward(), false, 47_002)];
+        match tool_pill(ui, x, by, &nav, &mut used) {
+            Some(0) => self.go_up(),
+            Some(1) => self.go_back(),
+            Some(2) => self.go_forward(),
+            _ => {}
         }
-        x += bh + 12.0;
-        // the view modes, side by side
-        pill(ui, [x - 1.0, by - 1.0, 3.0 * (bh + 1.0) + 1.0, bh + 2.0]);
-        let modes = [(ViewMode::Icons, "layout-grid", cmd::VIEW_ICONS), (ViewMode::Compact, "columns-2", cmd::VIEW_COMPACT), (ViewMode::Details, "list", cmd::VIEW_DETAILS)];
+        x += pill_w(3) + GAP;
+
+        // the view modes side by side, or one button that opens them
+        let modes = [(ViewMode::Icons, "layout-grid", cmd::VIEW_ICONS), (ViewMode::Compact, "columns-2", cmd::VIEW_COMPACT), (ViewMode::Details, "list", cmd::VIEW_DETAILS), (ViewMode::Gallery, "image", cmd::VIEW_GALLERY)];
         let mut chosen = None;
-        for (i, (m, g, id)) in modes.into_iter().enumerate() {
-            let b = [x, by, bh, bh];
-            used |= hit(ui, b);
-            if tool(ui, b, g, true, self.prefs.view == m, 47_010 + i as u64) {
-                chosen = Some(id);
+        if views == 4 {
+            let tools: Vec<Tool> = modes.iter().enumerate().map(|(i, (m, g, _))| Tool::new(g, true, self.prefs.view == *m, 47_010 + i as u64)).collect();
+            if let Some(i) = tool_pill(ui, x, by, &tools, &mut used) {
+                chosen = Some(modes[i].2);
             }
-            x += bh + 1.0;
+        } else {
+            let (_, glyph, _) = modes.iter().find(|(m, _, _)| *m == self.prefs.view).copied().unwrap_or(modes[0]);
+            if tool_pill(ui, x, by, &[Tool::new(glyph, true, self.menu.is_some(), 47_013)], &mut used).is_some() {
+                self.last_pointer = [x, by + BTN + 6.0];
+                self.view_modes_menu([x, by + BTN + 6.0]);
+            }
         }
-        x += 9.0;
-        // the right end: search, Information panel, the menu
-        let mut rx = l.w - room[1] - 10.0 - bh;
-        pill(ui, [rx - 2.0 * (bh + 2.0) - 1.0, by - 1.0, 3.0 * bh + 6.0, bh + 2.0]);
-        let menu_r = [rx, by, bh, bh];
-        used |= hit(ui, menu_r);
-        let menu = tool(ui, menu_r, "menu", true, self.menu.is_some(), 47_020);
-        rx -= bh + 2.0;
-        let info_r = [rx, by, bh, bh];
-        used |= hit(ui, info_r);
-        let info = tool(ui, info_r, "panel-right", true, self.prefs.info_panel, 47_021);
-        rx -= bh + 2.0;
-        let find_r = [rx, by, bh, bh];
-        used |= hit(ui, find_r);
-        let find = tool(ui, find_r, "search", true, self.filter_open || !self.filter.is_empty(), 47_022);
-        rx -= 10.0;
+        x += pill_w(views) + GAP;
+
+        // the right end: search, the Information panel, the ≡ menu
+        let mut right_tools = vec![Tool::new("search", true, self.filter_open || !self.filter.is_empty(), 47_022)];
+        if info {
+            right_tools.push(Tool::new("panel-right", true, self.prefs.info_panel, 47_021));
+        }
+        if menu {
+            right_tools.push(Tool::new("menu", true, self.menu.is_some(), 47_020));
+        }
+        let rx = right - pill_w(right_tools.len()) + 1.0;
+        let pressed = tool_pill(ui, rx, by, &right_tools, &mut used);
+        let pressed = pressed.map(|i| right_tools[i].key);
+
         // the location bar between them
-        let bar = [x, by, (rx - x).max(80.0), bh];
+        let bar = [x, by - 1.0, (rx - GAP - 1.0 - x).max(80.0), BTN + 2.0];
         used |= ui.hit(bar);
         self.location_bar(ui, bar, host);
+
         if let Some(id) = chosen {
             self.command(id, host);
         }
-        if find {
-            if self.filter_open || !self.filter.is_empty() {
-                self.filter_open = false;
-                self.set_query(String::new());
-            } else {
-                self.command(crate::actions::FIND, host);
+        match pressed {
+            Some(47_022) => {
+                if self.filter_open || !self.filter.is_empty() {
+                    self.filter_open = false;
+                    self.set_query(String::new());
+                } else {
+                    self.command(crate::actions::FIND, host);
+                }
             }
-        }
-        if info {
-            self.command(crate::actions::INFO_PANEL, host);
-        }
-        if menu {
-            let at = [menu_r[0] + menu_r[2], menu_r[1] + menu_r[3] + 4.0];
-            self.last_pointer = at;
-            self.hamburger(at);
+            Some(47_021) => self.command(crate::actions::INFO_PANEL, host),
+            Some(47_020) => {
+                let at = [right - 6.0, by + BTN + 6.0];
+                self.last_pointer = at;
+                self.hamburger(at);
+            }
+            _ => {}
         }
         self.editing = ui.editing();
-        let _ = ink;
-        chrome::integrated(ui, host, [l.w, l.h], TOOL_H, used);
+        // the window's buttons and the drag area: the header bar's row, or the toolbar's when it is the header
+        if hdr > 0.0 {
+            chrome::integrated(ui, host, [l.w, l.h], hdr, head_used);
+        } else {
+            chrome::integrated(ui, host, [l.w, l.h], TOOL_H, used);
+        }
+    }
+
+    /// The menu under the single view-mode button of a narrow toolbar.
+    fn view_modes_menu(&mut self, at: [f32; 2]) {
+        use chebrium::appmenu::Item;
+        let v = self.prefs.view;
+        let items = vec![
+            Item::new(cmd::VIEW_ICONS, "Icons").key("Ctrl+1").icon("layout-grid").checked(v == ViewMode::Icons),
+            Item::new(cmd::VIEW_COMPACT, "Compact").key("Ctrl+3").icon("columns-2").checked(v == ViewMode::Compact),
+            Item::new(cmd::VIEW_DETAILS, "Details").key("Ctrl+2").icon("list").checked(v == ViewMode::Details),
+            Item::new(cmd::VIEW_GALLERY, "Gallery").key("Ctrl+4").icon("image").checked(v == ViewMode::Gallery),
+        ];
+        self.menu = Some(chebrium::popmenu::PopMenu::new(at, items));
     }
 
     /// Dolphin's location bar: Home › Documents › … in a field; a press on its free part types a location.
@@ -177,6 +290,7 @@ impl FilesApp {
         }
         let _ = dark;
         ui.fill(r, r[3] / 2.0, ink, 0.065);
+        ui.push_clip(r);
         let cy = r[1] + r[3] / 2.0;
         let mut x = r[0] + 12.0;
         let mut go = None;
@@ -185,11 +299,15 @@ impl FilesApp {
             ui.glyph(x + 8.0, cy, 15.0, glyph, ui.accent, 1.0);
             ui.text_raw(x + 24.0, cy + 4.5, &crate::place_title(&self.cwd), 13.0, false, ink, 0.9, Align::Left);
         } else {
-            let parts = self.crumbs();
+            let mut parts = self.crumbs();
             let size = 13.0;
-            let widths: Vec<f32> = parts.iter().map(|(n, _)| ui.measure_raw(n, size, false) + 16.0).collect();
             let sep = 16.0;
             let max_w = r[2] - 40.0;
+            // the folder's own name may be longer than the bar: its end is cut
+            if let Some((n, _)) = parts.last_mut() {
+                *n = fit(ui, n, size, true, max_w - 24.0);
+            }
+            let widths: Vec<f32> = parts.iter().map(|(n, _)| ui.measure_raw(n, size, false) + 16.0).collect();
             let mut start = 0;
             while start + 1 < parts.len() && widths[start..].iter().sum::<f32>() + sep * (parts.len() - start) as f32 > max_w {
                 start += 1;
@@ -222,6 +340,7 @@ impl FilesApp {
                 }
             }
         }
+        ui.pop_clip();
         // the free part types a location
         let free = [x + 4.0, r[1], (r[0] + r[2] - x - 4.0).max(0.0), r[3]];
         if ui.hit(free) {
@@ -281,6 +400,18 @@ impl FilesApp {
             let zr = [rx - zw, cy - 4.0, zw, 8.0];
             rx -= zw + 34.0;
             ui.glyph(zr[0] - 14.0, cy, 13.0, "zoom-in", ink, 0.55);
+            if self.prefs.view == ViewMode::Gallery {
+                // the knob to the right: bigger tiles, fewer of them a row
+                let sum = (crate::gallery::MIN_COLS + crate::gallery::MAX_COLS) as f32;
+                let mut v = sum - self.prefs.gallery_cols as f32;
+                ui.slider_bare(zr, &mut v, crate::gallery::MIN_COLS as f32, crate::gallery::MAX_COLS as f32);
+                let cols = (sum - v.round()) as u32;
+                if cols != self.prefs.gallery_cols {
+                    self.prefs.gallery_cols = cols;
+                    self.save_prefs();
+                    host.redraw = true;
+                }
+            } else {
             let icons = self.prefs.view == ViewMode::Icons;
             let (lo, hi) = if icons { (40.0, 128.0) } else { (24.0, 44.0) };
             let mut v = if icons { self.prefs.icon_size } else { self.prefs.row_h };
@@ -298,75 +429,110 @@ impl FilesApp {
             if !dragging && (v - old).abs() >= 1.0 {
                 self.save_prefs();
             }
+            }
         }
         let status = fit(ui, &status, 12.0, false, (rx - r[0] - 24.0).max(60.0));
         ui.text_raw(r[0] + 14.0, cy + 4.2, &status, 12.0, false, ink, 0.75, Align::Left);
     }
 
+    /// The Places card: Dolphin's sections (Places, Recent, System, Devices) in the Finder card that runs the whole height.
+    /// The window's buttons sit on its top, so the rows start below them; a short window scrolls them.
     pub fn dolphin_places(&mut self, ui: &mut Ui<'_>, side: [f32; 4], drop_hot: Option<&PathBuf>, host: &mut Host) {
         let (ink, accent) = (ui.ink, ui.accent);
-        let row_h = 30.0;
-        let mut y = side[1] + 14.0;
-        let side = [side[0] + 8.0, side[1], side[2] - 16.0, side[3] - 8.0];
-        let mut rows: Vec<(String, &'static str, PathBuf, [f32; 4])> = Vec::new();
+        let card = [8.0, 8.0, side[2] - 16.0, side[3] - 16.0];
+        let (x, w, row_h) = (14.0, side[2] - 28.0, SIDE_ROW);
+        let headers = self.prefs.sidebar_headers;
+        // the rows with their rectangles as if not scrolled
+        let mut rows: Vec<(String, &'static str, PathBuf, [f32; 4], bool)> = Vec::new();
         let mut heads: Vec<(String, f32)> = Vec::new();
+        // the rows start below the window's buttons when they sit on this card (a Mac-style desktop), else near its top
+        let bar = if self.header_row { HEADER_H } else { TOOL_H };
+        let top = if chrome::button_room(host)[0] > 0.0 { bar / 2.0 + 30.0 } else { 20.0 };
+        let clip_y = top - 12.0;
+        let mut y = top;
         for (title, group) in self.side_groups() {
             if group.is_empty() {
                 continue;
             }
-            if self.prefs.sidebar_headers {
-                heads.push((chebrium::i18n::tr(title).to_uppercase(), y + 16.0));
-                y += 24.0;
+            if headers {
+                heads.push((chebrium::i18n::tr(title).to_uppercase(), y + 6.0));
+                y += SIDE_HEAD;
             }
             for (name, glyph, path) in group {
-                rows.push((name, glyph, path, [side[0] + 6.0, y, side[2] - 12.0, row_h]));
-                y += row_h + 1.0;
+                rows.push((name, glyph, path, [x, y, w, row_h], false));
+                y += SIDE_STEP;
             }
-            y += 8.0;
+            y += SIDE_GAP;
         }
-        // the disks, as Dolphin's Devices
-        let devices: Vec<(String, PathBuf, f32)> = self.devices.iter().map(|d| (d.label.clone(), d.path.clone(), if d.total > 0 { 1.0 - d.free as f32 / d.total as f32 } else { 0.0 })).collect();
-        if !devices.is_empty() && self.prefs.sidebar_headers {
-            heads.push((chebrium::i18n::tr("Devices").to_uppercase(), y + 16.0));
-            y += 24.0;
+        // the disks: rows like the places, each with a thin line of how full it is under its name
+        if !self.devices.is_empty() {
+            if headers {
+                heads.push((chebrium::i18n::tr("Devices").to_uppercase(), y + 6.0));
+                y += SIDE_HEAD;
+            }
+            for d in &self.devices {
+                rows.push((d.label.clone(), memrium_de::fsops::device_glyph(&d.path), d.path.clone(), [x, y, w, row_h + 4.0], true));
+                y += SIDE_STEP + 4.0;
+            }
         }
-        let dev_first = rows.len();
-        for (label, path, _) in &devices {
-            rows.push((label.clone(), "hard-drive", path.clone(), [side[0] + 6.0, y, side[2] - 12.0, row_h + 6.0]));
-            y += row_h + 7.0;
+        // scrolling: the wheel over the card moves the rows under the buttons
+        let max = (y + 8.0 - (card[1] + card[3])).max(0.0);
+        if ui.scroll != 0.0 && max > 0.0 && ui.hit(card) {
+            self.side_scroll += ui.scroll;
+            ui.scroll = 0.0;
         }
-        self.place_rects = rows.iter().map(|(_, _, p, r)| (p.clone(), *r)).collect();
-        for (t, ty) in heads {
-            ui.text_raw(side[0] + 16.0, ty, &t, 10.5, true, ink, 0.4, Align::Left);
+        self.side_scroll = self.side_scroll.clamp(0.0, max);
+        let off = self.side_scroll;
+        for (_, _, _, r, _) in rows.iter_mut() {
+            r[1] -= off;
+        }
+        for (_, hy) in heads.iter_mut() {
+            *hy -= off;
+        }
+        self.place_rects = rows.iter().map(|(_, _, p, r, _)| (p.clone(), *r)).collect();
+        // (a phone does not say how full it is: no line)
+        let devices: Vec<Option<f32>> = self.devices.iter().map(|d| (d.total > 0).then(|| (1.0 - d.free as f32 / d.total as f32).clamp(0.0, 1.0))).collect();
+        let first_dev = rows.iter().position(|r| r.4).unwrap_or(rows.len());
+        // everything is cut off above the buttons' row and at the card's bottom
+        ui.push_clip([card[0], clip_y, card[2], (card[1] + card[3] - clip_y).max(0.0)]);
+        let here = rows.iter().find(|r| r.2 == self.cwd).map(|r| r.3);
+        self.glide_highlight(ui, host, here);
+        for (t, ty) in &heads {
+            ui.text_raw(23.0, ty + 4.0, t, 10.0, true, ink, 0.4, Align::Left);
         }
         let mut go = None;
-        ui.push_clip(side);
-        for (i, (name, glyph, path, r)) in rows.iter().enumerate() {
+        for (i, (name, glyph, path, r, dev)) in rows.iter().enumerate() {
             let here = self.cwd == *path;
-            let hov = ui.hit(*r);
+            let hov = ui.hit(*r) && ui.hit([card[0], clip_y, card[2], (card[1] + card[3] - clip_y).max(0.0)]);
             if drop_hot == Some(path) {
-                ui.fill(*r, 9.0, accent, 0.4);
-            } else {
-                row(ui, *r, 48_000 + i as u64, hov, here, false);
+                ui.fill(*r, 8.0, accent, 0.4);
+            } else if !here {
+                let wash = ui.ease(48_000 + i as u64, if hov { 1.0 } else { 0.0 }, 22.0);
+                ui.fill(*r, 8.0, ink, 0.07 * wash);
             }
-            let dev = i >= dev_first;
-            let icy = if dev { r[1] + 13.0 } else { r[1] + r[3] / 2.0 };
-            ui.glyph(r[0] + 17.0, icy, 15.5, glyph, accent, 1.0);
-            let label = fit(ui, name, 13.0, here, r[2] - 44.0);
-            ui.text_raw(r[0] + 36.0, icy + 4.5, &label, 13.0, here, ink, 0.92, Align::Left);
-            if dev {
-                let used = devices[i - dev_first].2.clamp(0.0, 1.0);
-                let bar = [r[0] + 36.0, r[1] + r[3] - 9.0, r[2] - 48.0, 3.0];
-                ui.fill(bar, 1.5, ink, 0.12);
-                let col = if used > 0.9 { [0.86, 0.27, 0.24] } else { accent };
-                ui.fill([bar[0], bar[1], (bar[2] * used).max(3.0), bar[3]], 1.5, col, 0.9);
+            let used = if *dev { devices.get(i - first_dev).copied().flatten() } else { None };
+            // the name moves up a little to leave room for the line
+            let icy = r[1] + r[3] / 2.0 - if used.is_some() { 2.0 } else { 0.0 };
+            if *dev {
+                ui.glyph(r[0] + 15.0, icy, SIDE_ICON, glyph, accent, 1.0);
+            } else {
+                crate::view::side_glyph(ui, r[0] + 15.0, icy, SIDE_ICON, glyph, name, accent);
+            }
+            let label = fit(ui, name, SIDE_TEXT, here, r[2] - 38.0);
+            ui.text_raw(r[0] + 31.0, icy + 4.4, &label, SIDE_TEXT, here, ink, 0.95, Align::Left);
+            if let Some(used) = used {
+                let bar = [r[0] + 31.0, r[1] + r[3] - 4.0, r[2] - 41.0, 2.0];
+                ui.fill(bar, 1.25, ink, 0.12);
+                if used > 0.0 {
+                    let col = if used > 0.9 { [0.92, 0.3, 0.27] } else { accent };
+                    ui.fill([bar[0], bar[1], (bar[2] * used).max(2.5), bar[3]], 1.25, col, 1.0);
+                }
             }
             if hov && ui.click {
                 go = Some(path.clone());
             }
         }
         ui.pop_clip();
-        let _ = host;
         if let Some(p) = go {
             self.go(p);
         }
@@ -461,5 +627,29 @@ impl FilesApp {
         v.push(Item::sep());
         v.push(Item::new(cmd::TERMINAL, "Open Terminal here").icon("terminal").enabled(!self.pseudo()));
         self.menu = Some(chebrium::popmenu::PopMenu::new(at, v));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_toolbar_drops_what_does_not_fit() {
+        const NAMES: f32 = 230.0;
+        // a roomy window shows everything, the menu names too
+        assert_eq!(toolbar_plan(900.0, NAMES, false), (true, 3, true));
+        // a narrower one folds the view modes into one button
+        assert_eq!(toolbar_plan(640.0, NAMES, false), (true, 1, true));
+        // then the Information button goes
+        assert_eq!(toolbar_plan(600.0, NAMES, false), (true, 1, false));
+        // then the names give way to the ≡ button
+        let (names, _, _) = toolbar_plan(480.0, NAMES, false);
+        assert!(!names);
+        // with the desktop's menu bar there are no names and no ≡: the same width has room for more
+        assert_eq!(toolbar_plan(440.0, 0.0, true), (false, 3, true));
+        assert_ne!(toolbar_plan(440.0, 0.0, false), (false, 3, true));
+        // a hopeless width still gives the smallest set
+        assert_eq!(toolbar_plan(10.0, NAMES, false), (false, 1, false));
     }
 }

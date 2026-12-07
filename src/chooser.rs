@@ -97,6 +97,19 @@ fn mime_of(file: &str) -> Option<&'static str> {
     })
 }
 
+/// Where files made of the clipboard for a dialog are kept; those older than a day are removed.
+pub fn pasted_dir() -> Option<PathBuf> {
+    let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    let dir = cache.join("memrium/pasted");
+    std::fs::create_dir_all(&dir).ok()?;
+    for old in std::fs::read_dir(&dir).ok()?.flatten() {
+        if old.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 86400) {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
+    Some(dir)
+}
+
 pub struct Chooser {
     pub mode: Mode,
     pub multiple: bool,

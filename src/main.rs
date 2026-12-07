@@ -10,8 +10,10 @@
 //! notices changes made by others.
 
 mod actions;
+mod cards;
 mod chooser;
 mod dolphin;
+mod gallery;
 mod icons;
 mod jobs;
 mod places;
@@ -102,6 +104,7 @@ pub(crate) struct FilesApp {
     pub devices: Vec<fsops::Mount>,
     /// where the list wants to be scrolled to (the drawn position eases towards it)
     pub scroll: f32,
+    pub gallery: gallery::State,
     /// bring the cursor row into view on the next frame
     pub reveal: bool,
     pub renaming: Option<PathBuf>,
@@ -146,6 +149,13 @@ pub(crate) struct FilesApp {
     /// the sidebar's one highlight: x, y, w, h and opacity
     pub side_hl: [Spring; 5],
     pub side_hl_init: bool,
+    /// how far the Places panel of the Dolphin layout is scrolled (when its rows do not fit)
+    pub side_scroll: f32,
+    /// the desktop's global menu shows the menus (Plasma's), so the header draws none
+    pub global_menu: bool,
+    /// the Dolphin layout has a header bar of its own (the window's buttons and the menus) above the toolbar: when the
+    /// menus are in the window; else the toolbar is the header (set each frame)
+    pub header_row: bool,
     /// where the pointer was at the last right press (a menu opened from the keyboard goes there too)
     pub last_pointer: [f32; 2],
     /// the place a sidebar menu was opened for
@@ -161,6 +171,13 @@ pub(crate) struct FilesApp {
     pub open_with: Vec<memrium_de::mimeapps::Handler>,
     pub picker: Option<Picker>,
     pub bookmarks: Vec<places::Bookmark>,
+    /// the tags some file has (the Tags of the sidebar)
+    pub tags_used: Vec<String>,
+    /// the tags of the last Assign Tags menu (its entries are indices into this)
+    pub menu_tags: Vec<String>,
+    /// the card of a new tag, and of a folder colour of one's own
+    pub tag_new: Option<cards::NewTag>,
+    pub colour_pick: Option<cards::ColourPick>,
     /// a search from the folder down (the filter field with a query in it)
     pub search: Option<search::Search>,
     /// the tabs (the shown one is `tab`; its slot is stale while it is shown)
@@ -196,6 +213,7 @@ impl FilesApp {
             system,
             devices: fsops::mounts(),
             scroll: 0.0,
+            gallery: Default::default(),
             reveal: false,
             renaming: None,
             want_rename: false,
@@ -225,6 +243,9 @@ impl FilesApp {
             done: false,
             side_hl: [Spring::new(0.0, 2200.0, 1.0), Spring::new(0.0, 2200.0, 1.0), Spring::new(0.0, 2200.0, 1.0), Spring::new(0.0, 2200.0, 1.0), Spring::new(0.0, 2400.0, 1.0)],
             side_hl_init: false,
+            side_scroll: 0.0,
+            global_menu: false,
+            header_row: false,
             last_pointer: [200.0, 120.0],
             menu_place: None,
             jobs: Vec::new(),
@@ -235,6 +256,10 @@ impl FilesApp {
             open_with: Vec::new(),
             picker: None,
             bookmarks: places::bookmarks(),
+            tags_used: fsops::tagged(None).1,
+            menu_tags: Vec::new(),
+            tag_new: None,
+            colour_pick: None,
             search: None,
             tabs: Vec::new(),
             tab: 0,
@@ -248,6 +273,7 @@ impl FilesApp {
         if !pseudo_path(&app.cwd) {
             app.cwd = app.cwd.canonicalize().unwrap_or(app.cwd.clone());
         }
+        app.auto_view();
         app.reload();
         app.tabs.push(app.snapshot());
         app
@@ -269,6 +295,9 @@ impl FilesApp {
         } else if places::is_recent(&self.cwd) {
             self.error.clear();
             places::recent_entries()
+        } else if let Some(tag) = places::tag_of(&self.cwd) {
+            self.error.clear();
+            places::tag_entries(tag)
         } else {
             let p = &self.prefs;
             match fsops::list_dir(&self.cwd, p.show_hidden, p.sort, p.sort_desc, p.dirs_first) {
@@ -294,6 +323,9 @@ impl FilesApp {
     pub fn apply_filter(&mut self) {
         let w = search::words(&self.filter);
         self.shown = (0..self.entries.len()).filter(|&i| w.is_empty() || search::matches(self.entries[i].title(), &w) || search::matches(&self.entries[i].name, &w)).collect();
+        if self.prefs.view == ViewMode::Gallery {
+            gallery::order(&self.entries, &mut self.shown);
+        }
         self.cursor = self.cursor.filter(|&i| i < self.shown.len());
     }
 
@@ -304,7 +336,7 @@ impl FilesApp {
 
     /// The list holds entries of many folders (search results, Recent): the details show where each is.
     pub fn mixed(&self) -> bool {
-        self.searching() || places::is_recent(&self.cwd)
+        self.searching() || places::is_recent(&self.cwd) || places::tag_of(&self.cwd).is_some()
     }
 
     fn restart_search(&mut self) {
@@ -413,6 +445,8 @@ impl FilesApp {
         if let Some(c) = &mut self.chooser {
             c.replace = false;
         }
+        self.gallery.cols = 0;
+        self.auto_view();
         self.reload();
     }
 
@@ -578,6 +612,19 @@ impl FilesApp {
             None if delta >= 0 => 0,
             None => n - 1,
         };
+        self.move_to(next, extend);
+    }
+
+    /// The arrows up and down in the gallery: `rows` rows, across the headings.
+    fn move_rows(&mut self, rows: isize, extend: bool) {
+        let Some(mut at) = self.cursor.filter(|_| self.gallery.layout.rects.len() == self.shown.len()) else { return self.move_cursor(rows.signum(), extend) };
+        for _ in 0..rows.unsigned_abs() {
+            at = self.gallery.layout.step(at, rows > 0);
+        }
+        self.move_to(at, extend);
+    }
+
+    fn move_to(&mut self, next: usize, extend: bool) {
         if extend {
             if self.anchor.is_none() {
                 self.anchor = Some(self.at(self.cursor.unwrap_or(next)).path.clone());
@@ -667,6 +714,26 @@ impl FilesApp {
         self.done = true;
     }
 
+    /// The dialog's "Paste": the files on the clipboard are the answer, or a file made of its picture or text.
+    pub fn paste_choose(&mut self) {
+        let Some(many) = self.chooser.as_ref().filter(|c| c.mode == Mode::Open).map(|c| c.multiple) else { return };
+        let mut paths: Vec<PathBuf> = self.fm.clip_files().into_iter().filter(|p| p.is_file()).collect();
+        if paths.is_empty() {
+            let Some(dir) = chooser::pasted_dir() else { return };
+            paths.extend(self.fm.paste_data(&dir));
+        }
+        if !many {
+            paths.truncate(1);
+        }
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(c) = &self.chooser {
+            c.emit(&paths);
+            self.done = true;
+        }
+    }
+
     // ---------------------------------------------------------------- changes
 
     /// Files changed on disk through `fm`: show the folder as it is now.
@@ -678,8 +745,38 @@ impl FilesApp {
     /// The preferences changed: keep them (not from a file dialog, which only borrows the look).
     pub fn save_prefs(&mut self) {
         if self.chooser.is_none() {
-            self.prefs.save();
+            let mut p = self.prefs.clone();
+            // a gallery put on by the folder is not what the user chose
+            p.view = self.gallery.saved.unwrap_or(p.view);
+            p.save();
         }
+    }
+
+    /// Folders of photos show the gallery while one is in them; the chosen view comes back outside.
+    fn auto_view(&mut self) {
+        if self.chooser.is_none() && gallery::suits(&self.cwd) {
+            if self.gallery.saved.is_none() && self.prefs.view != ViewMode::Gallery {
+                self.gallery.saved = Some(std::mem::replace(&mut self.prefs.view, ViewMode::Gallery));
+            }
+        } else if let Some(v) = self.gallery.saved.take() {
+            self.prefs.view = v;
+        }
+    }
+
+    /// The user picked a view: it stays, and the selection with it (the gallery has an order of its own).
+    pub fn set_view(&mut self, v: ViewMode) {
+        self.gallery.saved = None;
+        self.gallery.cols = 0;
+        self.prefs.view = v;
+        self.reorder();
+    }
+
+    /// Order the entries as the view wants them again, the cursor staying on its file.
+    fn reorder(&mut self) {
+        let at = self.cursor.filter(|&i| i < self.shown.len()).map(|i| self.at(i).path.clone());
+        self.apply_filter();
+        self.cursor = at.and_then(|p| self.shown.iter().position(|&k| self.entries[k].path == p));
+        self.reveal = true;
     }
 
     /// The name of the entry being renamed was given: rename it, or ask first when it looks like a conversion.
@@ -865,6 +962,9 @@ impl FilesApp {
             m.key(key);
             return;
         }
+        if self.card_key(key) {
+            return;
+        }
         if self.props.is_some() && matches!(key, Key::Esc | Key::Enter) {
             self.props = None;
             return;
@@ -917,6 +1017,10 @@ impl FilesApp {
                     self.open(i);
                 }
             }
+            Key::Down if self.prefs.view == ViewMode::Gallery => self.move_rows(1, shift),
+            Key::Up if self.prefs.view == ViewMode::Gallery => self.move_rows(-1, shift),
+            Key::PageDown if !mods.ctrl && self.prefs.view == ViewMode::Gallery => self.move_rows(4, shift),
+            Key::PageUp if !mods.ctrl && self.prefs.view == ViewMode::Gallery => self.move_rows(-4, shift),
             Key::Down => self.move_cursor(cols, shift),
             Key::Up => self.move_cursor(-cols, shift),
             Key::Right if grid => self.move_cursor(1, shift),
@@ -970,6 +1074,7 @@ impl FilesApp {
                 '1' => self.command(cmd::VIEW_ICONS, host),
                 '2' => self.command(cmd::VIEW_DETAILS, host),
                 '3' => self.command(cmd::VIEW_COMPACT, host),
+                '4' => self.command(cmd::VIEW_GALLERY, host),
                 '=' | '+' => self.command(actions::ZOOM_IN, host),
                 '-' => self.command(actions::ZOOM_OUT, host),
                 'i' => self.command(cmd::PROPERTIES, host),
@@ -996,7 +1101,7 @@ impl FilesApp {
 
 /// Computer and Recent are places that are not folders of the disk.
 pub(crate) fn pseudo_path(p: &Path) -> bool {
-    fsops::is_computer(p) || places::is_recent(p)
+    fsops::is_computer(p) || places::is_recent(p) || places::tag_of(p).is_some()
 }
 
 /// What a place is called in a title or a tab.
@@ -1005,6 +1110,8 @@ pub(crate) fn place_title(p: &Path) -> String {
         chebrium::i18n::tr("Computer").into_owned()
     } else if places::is_recent(p) {
         chebrium::i18n::tr("Recent Files").into_owned()
+    } else if let Some(tag) = places::tag_of(p) {
+        chebrium::i18n::trf("Tagged “{}”", &[tag.to_string()])
     } else if *p == fsops::home() {
         chebrium::i18n::tr("Home").into_owned()
     } else if *p == fsops::trash_path() {
@@ -1033,6 +1140,8 @@ pub(crate) fn socket() -> String {
 
 impl App for FilesApp {
     fn start(&mut self, waker: Waker) {
+        let wake = waker.clone();
+        fsops::watch_clipboard(move || wake.wake());
         self.icons.start(waker.clone());
         self.watch.start(waker.clone());
         self.previews.start(waker.clone());
@@ -1044,6 +1153,7 @@ impl App for FilesApp {
     }
 
     fn tick(&mut self, host: &mut Host) {
+        host.redraw |= fsops::clipboard_changed();
         self.poll_mount();
         if self.poll_jobs() || !self.jobs.is_empty() {
             host.redraw = true;
@@ -1053,12 +1163,18 @@ impl App for FilesApp {
         }
         let ch = self.watch.take();
         if ch.prefs {
-            let p = FilesPrefs::load();
+            let mut p = FilesPrefs::load();
+            if let Some(v) = &mut self.gallery.saved {
+                *v = std::mem::replace(&mut p.view, ViewMode::Gallery);
+            }
             if p != self.prefs {
+                let reorder = (p.view == ViewMode::Gallery) != (self.prefs.view == ViewMode::Gallery);
                 let relist = (p.show_hidden, p.sort, p.sort_desc, p.dirs_first) != (self.prefs.show_hidden, self.prefs.sort, self.prefs.sort_desc, self.prefs.dirs_first);
                 self.prefs = p;
                 if relist {
                     self.reload();
+                } else if reorder {
+                    self.reorder();
                 }
             }
         }
@@ -1219,7 +1335,7 @@ fn main() {
     let start = start.or_else(|| file.as_ref().and_then(|f| f.parent().map(|d| d.to_path_buf()))).unwrap_or_else(fsops::home);
     let title = chooser.as_ref().map_or("Files".to_string(), |c| c.title.clone());
     let (w, h) = if chooser.is_some() { (880, 580) } else { (980, 620) };
-    app::run(Config::new(&title, "memrium-files").size(w, h).min_size(560, 360).decorations(Decorations::Client), {
+    app::run(Config::new(&title, "memrium-files").size(w, h).min_size(640, 380).decorations(Decorations::Client), {
         let mut app = FilesApp::new(start, chooser);
         if let Some(f) = &file {
             app.select_path(&f.canonicalize().unwrap_or(f.clone()));

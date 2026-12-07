@@ -26,10 +26,78 @@ pub const ADD_BOOKMARK: u32 = 512;
 pub const REMOVE_BOOKMARK: u32 = 513;
 pub const OPEN_WITH_OTHER: u32 = 514;
 pub const STYLE_DOLPHIN: u32 = 516;
+/// "Eject" of a removable drive in the sidebar
+const EJECT_PLACE: u32 = 517;
 /// "Open With" a program: this plus the index in `FilesApp::open_with`
 pub const OPEN_WITH_BASE: u32 = 800;
 /// the bookmarks in the Go menu
 pub const BOOKMARK_BASE: u32 = 900;
+/// "Folder Colour": this is the folder's own colour, this plus 1 + the index in `fsops::FOLDER_COLOURS` the others
+pub const FOLDER_COLOUR_BASE: u32 = 1000;
+/// "Create New…" of Assign Tags
+pub const TAG_NEW: u32 = 1099;
+/// "Assign Tags": this plus the index in `FilesApp::menu_tags` puts that tag on the selection or takes it off
+pub const TAG_BASE: u32 = 1100;
+/// how many tags the menu lists at most (their numbers end there)
+const TAG_MENU_MAX: usize = 24;
+/// "Other…" in the row of folder colours
+pub const FOLDER_COLOUR_OTHER: u32 = 1090;
+/// the colours in the row itself (the first of `fsops::FOLDER_COLOURS` by their names); the rest are on the card
+const ROW_COLOURS: [&str; 6] = ["red", "orange", "yellow", "green", "violet", "pink"];
+
+/// The tags there are: those in use and those of the selection, which may be another program's.
+pub fn tag_list(used: &[String], sel: &[Vec<String>]) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    // (the selection's first: they are never cut off)
+    for t in sel.iter().flatten().chain(used) {
+        if v.len() < TAG_MENU_MAX && !v.iter().any(|o| o.to_lowercase() == t.to_lowercase()) {
+            v.push(t.clone());
+        }
+    }
+    v.sort_by_key(|t| (fsops::TAG_COLOURS.iter().position(|(n, _)| n.eq_ignore_ascii_case(t)).unwrap_or(99), t.to_lowercase()));
+    v
+}
+
+/// "Create New…", then a box per tag: checked when every selected file has it, a dash when some do.
+pub fn tag_items(list: &[String], sel: &[Vec<String>]) -> Vec<Item> {
+    let mut v = vec![Item::new(TAG_NEW, "Create New…").icon("tag+plus")];
+    if !list.is_empty() {
+        v.push(Item::sep());
+    }
+    for (i, name) in list.iter().enumerate() {
+        let have = sel.iter().filter(|t| t.iter().any(|t| t.to_lowercase() == name.to_lowercase())).count();
+        v.push(Item::new(TAG_BASE + i as u32, name.clone()).icon("tag").swatch(fsops::tag_colour(name)).boxed(have > 0 && have == sel.len(), have > 0 && have < sel.len()));
+    }
+    v
+}
+
+/// The row of colours a folder can be given, the one the selected folders have ringed. A colour that is not in the row
+/// but is theirs shows as one more squircle, left of "Other…".
+fn folder_colour_row(sel: &[&fsops::Entry]) -> Item {
+    let now: Vec<(Option<String>, Option<[f32; 3]>)> = sel.iter().map(|e| (fsops::folder_icon(&e.path).filter(|i| fsops::colour_of_icon(i).is_some()), fsops::folder_colour(&e.path))).collect();
+    let all = |icon: Option<&str>| now.iter().all(|(n, c)| c.is_none() && n.as_deref() == icon);
+    let mut v = vec![Item::new(FOLDER_COLOUR_BASE, "Default").swatch(fsops::FOLDER_BLUE).checked(all(None))];
+    let mut extra = now.first().and_then(|(_, c)| *c).filter(|c| now.iter().all(|n| n.1 == Some(*c)));
+    for (i, (name, label, c)) in fsops::FOLDER_COLOURS.iter().enumerate() {
+        let on = all(Some(&format!("folder-{name}")));
+        if ROW_COLOURS.contains(name) {
+            v.push(Item::new(FOLDER_COLOUR_BASE + 1 + i as u32, *label).swatch(*c).checked(on));
+        } else if on {
+            extra = Some(*c);
+        }
+    }
+    if let Some(c) = extra {
+        v.push(Item::new(FOLDER_COLOUR_OTHER, "Other…").swatch(c).checked(true));
+    }
+    v.push(Item::new(FOLDER_COLOUR_OTHER, "Other…"));
+    Item::row_of(v)
+}
+
+/// A program installed twice (two desktop files with one name) is listed once, the better ranked.
+pub fn one_of_each(list: Vec<memrium_de::mimeapps::Handler>) -> Vec<memrium_de::mimeapps::Handler> {
+    let mut seen = std::collections::HashSet::new();
+    list.into_iter().filter(|h| seen.insert(h.name.trim().to_lowercase())).collect()
+}
 
 /// The shell's menu entry as one of the toolkit's.
 pub fn item_of(m: &MenuItem) -> Item {
@@ -55,7 +123,7 @@ fn mi(id: u32, label: &str, icon: &'static str) -> Item {
 fn view_items(a: &FilesApp) -> Vec<Item> {
     let p = &a.prefs;
     vec![
-        Item::parent("View mode", vec![Item::new(cmd::VIEW_ICONS, "Icons").key("Ctrl+1").checked(p.view == ViewMode::Icons), Item::new(cmd::VIEW_DETAILS, "Details").key("Ctrl+2").checked(p.view == ViewMode::Details), Item::new(cmd::VIEW_COMPACT, "Compact").key("Ctrl+3").checked(p.view == ViewMode::Compact)]),
+        Item::parent("View mode", vec![Item::new(cmd::VIEW_ICONS, "Icons").key("Ctrl+1").checked(p.view == ViewMode::Icons), Item::new(cmd::VIEW_DETAILS, "Details").key("Ctrl+2").checked(p.view == ViewMode::Details), Item::new(cmd::VIEW_COMPACT, "Compact").key("Ctrl+3").checked(p.view == ViewMode::Compact), Item::new(cmd::VIEW_GALLERY, "Gallery").key("Ctrl+4").checked(p.view == ViewMode::Gallery)]),
         Item::parent(
             "Sort by",
             vec![
@@ -128,6 +196,7 @@ pub fn bar_menus(a: &FilesApp) -> Vec<Menu> {
                 Item::new(cmd::RENAME, "Rename").key("F2").enabled(one),
                 Item::new(cmd::TRASH, "Move to Trash").key("Delete").enabled(some && !a.in_trash()),
                 Item::new(cmd::PROPERTIES, "Properties").key("Ctrl+I").enabled(one),
+                mi(cmd::TERMINAL, "Open Terminal here", "terminal").enabled(!a.pseudo()),
                 Item::sep(),
                 Item::new(CLOSE_TAB, "Close Tab").key("Ctrl+W").enabled(a.tabs.len() > 1),
                 Item::new(CLOSE, "Close Window").key("Ctrl+Q"),
@@ -164,6 +233,9 @@ impl FilesApp {
                 self.select_only(i);
             }
             self.prepare_open_with();
+            let have: Vec<Vec<String>> = self.selected_entries().iter().map(|e| fsops::tags_of(&e.path)).collect();
+            self.tags_used = fsops::tagged(None).1;
+            self.menu_tags = tag_list(&self.tags_used, &have);
             self.entry_menu()
         } else if chebrium::ui::inside(at, self.list_rect) {
             self.sel.clear();
@@ -187,6 +259,10 @@ impl FilesApp {
             v.push(Item::sep());
             v.push(mi(REMOVE_BOOKMARK, "Remove from Places", "bookmark"));
         }
+        if fsops::is_removable(&path) {
+            v.push(Item::sep());
+            v.push(mi(EJECT_PLACE, "Eject", "upload"));
+        }
         if path == fsops::trash_path() {
             v.push(Item::sep());
             v.push(mi(cmd::EMPTY_TRASH, "Empty Trash", "trash-2").danger());
@@ -202,7 +278,7 @@ impl FilesApp {
             v.push(Item::sep());
         } else if !c {
             v.push(Item::parent("Create New", vec![mi(cmd::NEW_FOLDER, "Folder", "folder-plus").key("Ctrl+Shift+N"), mi(cmd::NEW_FILE, "Text file", "file-text")]).icon("file-plus"));
-            v.push(mi(cmd::PASTE, "Paste", "clipboard-paste").key("Ctrl+V").enabled(self.fm.can_paste()));
+            v.push(mi(cmd::PASTE, self.fm.paste_label(), "clipboard-paste").key("Ctrl+V").enabled(self.fm.can_paste()));
             v.push(mi(cmd::UNDO, "Undo", "undo-2").key("Ctrl+Z").enabled(self.fm.can_undo()));
             v.push(Item::sep());
         }
@@ -228,7 +304,7 @@ impl FilesApp {
         self.open_with = match sel.first() {
             Some(e) if !e.is_dir => {
                 let mime = memrium_de::mimeapps::mime_of(&e.path);
-                memrium_de::mimeapps::handlers_for(&mime).into_iter().take(8).collect()
+                one_of_each(memrium_de::mimeapps::handlers_for(&mime)).into_iter().take(8).collect()
             }
             _ => Vec::new(),
         };
@@ -239,7 +315,7 @@ impl FilesApp {
         let files: Vec<PathBuf> = self.selected_entries().iter().filter(|e| !e.is_dir).map(|e| e.path.clone()).collect();
         let Some(first) = files.first() else { return };
         let mime = memrium_de::mimeapps::mime_of(first);
-        let list = memrium_de::mimeapps::handlers_for(&mime);
+        let list = one_of_each(memrium_de::mimeapps::handlers_for(&mime));
         let all = list.is_empty();
         let mut p = crate::Picker { files, mime, list, chosen: 0, always: false, all, scroll: 0.0 };
         if all {
@@ -272,7 +348,8 @@ impl FilesApp {
             v.push(mi(OPEN_IN_TAB, "Open in New Tab", "plus"));
         }
         if sel.iter().any(|e| !e.is_dir) {
-            let mut sub: Vec<Item> = self.open_with.iter().enumerate().map(|(i, h)| Item::new(OPEN_WITH_BASE + i as u32, h.name.clone())).collect();
+            // (the glyph until the program's own icon is there, see `menu_pictures`)
+            let mut sub: Vec<Item> = self.open_with.iter().enumerate().map(|(i, h)| mi(OPEN_WITH_BASE + i as u32, &h.name, "app-window")).collect();
             if !sub.is_empty() {
                 sub.push(Item::sep());
             }
@@ -283,7 +360,7 @@ impl FilesApp {
         v.push(Item::sep());
         v.push(mi(cmd::CUT, "Cut", "scissors").key("Ctrl+X"));
         v.push(mi(cmd::COPY, "Copy", "copy").key("Ctrl+C"));
-        v.push(mi(cmd::PASTE, "Paste", "clipboard-paste").key("Ctrl+V").enabled(self.fm.can_paste() && one && sel[0].is_dir));
+        v.push(mi(cmd::PASTE, self.fm.paste_label(), "clipboard-paste").key("Ctrl+V").enabled(self.fm.can_paste() && one && sel[0].is_dir));
         v.push(Item::sep());
         v.push(mi(cmd::RENAME, "Rename…", "pencil").key("F2").enabled(one));
         if in_trash {
@@ -301,6 +378,10 @@ impl FilesApp {
             v.push(Item::sep());
             v.push(mi(cmd::DISCONNECT, "Disconnect", "x"));
         }
+        if one && self.computer() && fsops::is_removable(&sel[0].path) {
+            v.push(Item::sep());
+            v.push(mi(cmd::DISCONNECT, "Eject", "upload"));
+        }
         if !in_trash {
             v.push(mi(cmd::COMPRESS, "Compress…", "file-archive"));
         }
@@ -310,6 +391,14 @@ impl FilesApp {
         }
         if one && sel[0].is_dir && !self.bookmarks.iter().any(|b| b.path == sel[0].path) {
             v.push(mi(ADD_BOOKMARK, "Add to Places", "bookmark"));
+        }
+        if !in_trash && !self.pseudo_entry() {
+            let have: Vec<Vec<String>> = sel.iter().map(|e| fsops::tags_of(&e.path)).collect();
+            v.push(Item::parent("Assign Tags", tag_items(&self.menu_tags, &have)).icon("tag"));
+        }
+        if !in_trash && !self.pseudo_entry() && sel.iter().all(|e| e.is_dir) {
+            v.push(folder_colour_row(&sel));
+            v.push(Item::sep());
         }
         v.push(Item::new(cmd::COPY_PATH, "Copy path").enabled(one));
         v.push(mi(cmd::PROPERTIES, "Properties", "info").key("Ctrl+I").enabled(one));
@@ -342,6 +431,18 @@ impl FilesApp {
                 }
             }
             cmd::CUT | cmd::COPY if !paths.is_empty() => self.fm.set_clip(paths, id == cmd::CUT),
+            // in the dialog that opens files, what is on the clipboard is the answer
+            cmd::PASTE if self.chooser.as_ref().is_some_and(|c| c.mode == crate::chooser::Mode::Open) => self.paste_choose(),
+            cmd::PASTE if !self.pseudo() && self.fm.pending_data().is_some() => {
+                let dir = match self.selected_entries().as_slice() {
+                    [e] if e.is_dir => e.path.clone(),
+                    _ => self.cwd.clone(),
+                };
+                if let Some(p) = self.fm.paste_data(&dir) {
+                    self.changed();
+                    self.select_path(&p);
+                }
+            }
             cmd::PASTE if !self.pseudo() => {
                 let dir = match self.selected_entries().as_slice() {
                     [e] if e.is_dir => e.path.clone(),
@@ -462,6 +563,20 @@ impl FilesApp {
                 self.bookmarks = crate::places::bookmarks();
                 prefs = false;
             }
+            EJECT_PLACE => {
+                if let Some(p) = self.menu_place.take() {
+                    // nothing of ours may stay inside it
+                    if self.cwd.starts_with(&p) {
+                        self.go(crate::fsops::home());
+                    }
+                    self.fm.note = match fsops::eject(&p) {
+                        Ok(()) => chebrium::i18n::trf("Ejected {}", &[p.display().to_string()]),
+                        Err(e) => chebrium::i18n::trf("Could not eject: {}", &[e]),
+                    };
+                    self.devices = fsops::mounts();
+                }
+                prefs = false;
+            }
             REMOVE_BOOKMARK => {
                 if let Some(p) = self.menu_place.take() {
                     let _ = crate::places::remove_bookmark(&p);
@@ -479,6 +594,35 @@ impl FilesApp {
                 if let Err(e) = memrium_de::mimeapps::open_with(&h, &files, &crate::socket()) {
                     self.fm.note = chebrium::i18n::trf("{} did not start: {}", &[h.name.clone(), e.to_string()]);
                 }
+                prefs = false;
+            }
+            TAG_NEW => {
+                self.tag_new = Some(crate::cards::NewTag::new(paths.clone()));
+                prefs = false;
+            }
+            n if (TAG_BASE..TAG_BASE + self.menu_tags.len() as u32).contains(&n) => {
+                let tag = self.menu_tags[(n - TAG_BASE) as usize].clone();
+                let has = |p: &PathBuf| fsops::tags_of(p).iter().any(|t| t.to_lowercase() == tag.to_lowercase());
+                // on all of them already: taken off; else put on those without it
+                let on = paths.is_empty() || !paths.iter().all(has);
+                self.put_tag(&paths, &tag, on);
+                prefs = false;
+            }
+            FOLDER_COLOUR_OTHER => {
+                let dirs: Vec<PathBuf> = paths.iter().filter(|p| p.is_dir()).cloned().collect();
+                self.colour_pick = Some(crate::cards::ColourPick::new(dirs));
+                prefs = false;
+            }
+            n if (FOLDER_COLOUR_BASE..=FOLDER_COLOUR_BASE + fsops::FOLDER_COLOURS.len() as u32).contains(&n) => {
+                let icon = (n > FOLDER_COLOUR_BASE).then(|| format!("folder-{}", fsops::FOLDER_COLOURS[(n - FOLDER_COLOUR_BASE - 1) as usize].0));
+                for p in paths.iter().filter(|p| p.is_dir()) {
+                    if let Err(e) = fsops::set_folder_paint(p, icon.as_deref()) {
+                        self.fm.note = chebrium::i18n::trf("Could not change the colour: {}", &[e.to_string()]);
+                    }
+                }
+                // (writing `.directory` changed the folder's time: listed again, a folder of photos is drawn anew in its colour)
+                self.reload();
+                self.icons.forget();
                 prefs = false;
             }
             n if (BOOKMARK_BASE..BOOKMARK_BASE + self.bookmarks.len() as u32).contains(&n) => {
@@ -499,7 +643,11 @@ impl FilesApp {
             LOCATION => self.want_location = Some(self.cwd.to_string_lossy().to_string()),
             ZOOM_IN | ZOOM_OUT => {
                 let d = if id == ZOOM_IN { 1.0 } else { -1.0 };
-                if self.prefs.view == ViewMode::Icons {
+                if self.prefs.view == ViewMode::Gallery {
+                    // bigger tiles are fewer a row
+                    let cols = self.prefs.gallery_cols as i32 - d as i32;
+                    self.prefs.gallery_cols = cols.clamp(crate::gallery::MIN_COLS as i32, crate::gallery::MAX_COLS as i32) as u32;
+                } else if self.prefs.view == ViewMode::Icons {
                     self.prefs.icon_size = (self.prefs.icon_size + 8.0 * d).clamp(40.0, 128.0);
                 } else {
                     self.prefs.row_h = (self.prefs.row_h + 2.0 * d).clamp(24.0, 44.0);
@@ -513,9 +661,10 @@ impl FilesApp {
                 self.go(self.system[(n - 700) as usize].path.clone());
                 prefs = false;
             }
-            cmd::VIEW_ICONS => self.prefs.view = ViewMode::Icons,
-            cmd::VIEW_DETAILS => self.prefs.view = ViewMode::Details,
-            cmd::VIEW_COMPACT => self.prefs.view = ViewMode::Compact,
+            cmd::VIEW_ICONS => self.set_view(ViewMode::Icons),
+            cmd::VIEW_DETAILS => self.set_view(ViewMode::Details),
+            cmd::VIEW_COMPACT => self.set_view(ViewMode::Compact),
+            cmd::VIEW_GALLERY => self.set_view(ViewMode::Gallery),
             cmd::SORT_NAME | cmd::SORT_SIZE | cmd::SORT_DATE | cmd::SORT_KIND => {
                 self.sort_by(match id {
                     cmd::SORT_NAME => SortBy::Name,
@@ -554,6 +703,7 @@ impl FilesApp {
                 let hidden = self.prefs.show_hidden;
                 self.prefs = FilesPrefs::preset(PRESETS[(n - cmd::PRESET_BASE) as usize]);
                 self.prefs.show_hidden = hidden;
+                self.gallery.saved = None;
                 self.reload();
             }
             _ => prefs = false,

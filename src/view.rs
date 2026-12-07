@@ -5,6 +5,7 @@
 //! window (progress of copies, a name that is taken, Open With, Properties, Quick Look, the context menu).
 
 use crate::chooser::Mode;
+use crate::gallery;
 use crate::{place_title, FilesApp};
 use chebrium::app::Host;
 use chebrium::chrome;
@@ -16,7 +17,14 @@ use memrium_de::files::{cmd, FilesStyle, PathStyle, ViewMode};
 use memrium_de::fsops::{self, SortBy};
 use std::path::PathBuf;
 
-const SIDE_W: f32 = 210.0;
+const SIDE_W: f32 = 190.0;
+/// The compact sidebar, both looks: a row, the step to the next, a group's header, the room after a group.
+pub const SIDE_ROW: f32 = 26.0;
+pub const SIDE_STEP: f32 = 27.0;
+pub const SIDE_HEAD: f32 = 20.0;
+pub const SIDE_GAP: f32 = 4.0;
+pub const SIDE_TEXT: f32 = 12.5;
+pub const SIDE_ICON: f32 = 14.5;
 pub const TOP_H: f32 = 52.0;
 pub const HEAD_H: f32 = 28.0;
 const ACT_H: f32 = 40.0;
@@ -45,6 +53,8 @@ pub struct Lay {
     pub side: [f32; 4],
     /// the toolbar row's height (the labelled action row of the glass look included)
     pub top: f32,
+    /// the Dolphin layout's header bar (buttons and menus), zero tall when the toolbar is the header
+    pub header: [f32; 4],
     pub tabs: [f32; 4],
     /// the Dolphin search bar under the tabs
     pub find: [f32; 4],
@@ -56,6 +66,15 @@ pub struct Lay {
     pub info: [f32; 4],
     /// the file dialog's bar at the bottom
     pub foot: [f32; 4],
+}
+
+/// How a tile of the gallery looks now.
+struct Tile {
+    hov: bool,
+    selected: bool,
+    cursor: bool,
+    drop: bool,
+    alpha: f32,
 }
 
 impl FilesApp {
@@ -73,12 +92,16 @@ impl FilesApp {
         let tabs_h = if self.tabs.len() > 1 { TABS_H } else { 0.0 };
         let mut l = Lay { w, h, ..Default::default() };
         if dol {
-            let top = crate::dolphin::TOOL_H;
+            // Finder's skeleton with Dolphin's contents: the Places card runs the whole height (the window's buttons sit on
+            // it) and the paper sheet beside it carries the toolbar row, the tabs, the list and the status bar
+            let hdr = if self.header_row { crate::dolphin::HEADER_H } else { 0.0 };
+            let top = hdr + crate::dolphin::TOOL_H;
             l.top = top;
-            l.tabs = [0.0, top, w, tabs_h];
+            let side_w = if self.prefs.sidebar { self.prefs.sidebar_w.clamp(140.0, 320.0) } else { 0.0 };
+            l.header = [side_w, 0.0, w - side_w, hdr];
+            l.tabs = [side_w, top, w - side_w, tabs_h];
             let below = top + tabs_h;
-            let side_w = if self.prefs.sidebar { self.prefs.sidebar_w.clamp(160.0, 320.0) } else { 0.0 };
-            l.side = [0.0, below, side_w, h - below - foot_h];
+            l.side = [0.0, 0.0, side_w, h];
             let info_w = if self.prefs.info_panel && !dialog && w - side_w > 560.0 { crate::dolphin::INFO_W } else { 0.0 };
             let find_h = if self.filter_open || !self.filter.is_empty() { crate::dolphin::FIND_H } else { 0.0 };
             let (x0, x1) = (side_w, w - info_w);
@@ -91,7 +114,7 @@ impl FilesApp {
             l.info = [x1, below, info_w, h - below - foot_h];
             l.foot = [side_w, h - foot_h, w - side_w, foot_h];
         } else {
-            let side_w = if self.prefs.sidebar { SIDE_W.min(self.prefs.sidebar_w.max(170.0) + 10.0) } else { 0.0 };
+            let side_w = if self.prefs.sidebar { SIDE_W.min(self.prefs.sidebar_w.max(150.0) + 10.0) } else { 0.0 };
             let act = if !dialog && self.prefs.toolbar_labels { ACT_H } else { 0.0 };
             l.top = TOP_H + act;
             l.side = [0.0, 0.0, side_w, h];
@@ -115,7 +138,7 @@ impl FilesApp {
         let dol = self.dolphin();
         // an open menu or card is over everything: the window under it does not see the pointer
         let held = (self.menu.is_some()).then(|| popmenu::shield(ui));
-        let modal = self.props.is_some() || self.ask.is_some() || self.picker.is_some() || self.quick;
+        let modal = self.props.is_some() || self.ask.is_some() || self.picker.is_some() || self.quick || self.tag_new.is_some() || self.colour_pick.is_some();
         let veil = modal.then(|| (ui.mouse, ui.click, ui.double, ui.scroll));
         if veil.is_some() {
             ui.mouse = [-1000.0; 2];
@@ -124,6 +147,8 @@ impl FilesApp {
             ui.scroll = 0.0;
         }
         self.icons.begin_frame();
+        // the Dolphin layout's header bar is its own row when the menus are in the window (not on the desktop's bar)
+        self.header_row = dol && !dialog && !host.menu_bar && !self.global_menu;
         let l = self.layout(size);
         self.list_rect = l.list;
         self.side_rect = l.side;
@@ -218,6 +243,10 @@ impl FilesApp {
             self.draw_ask(ui, size, host);
         } else if self.picker.is_some() {
             self.draw_picker(ui, size, host);
+        } else if self.tag_new.is_some() {
+            self.draw_new_tag(ui, size, host);
+        } else if self.colour_pick.is_some() {
+            self.draw_colour_pick(ui, size, host);
         } else if let Some(e) = self.props.clone() {
             ui.fill([0.0, 0.0, w, h], 0.0, [0.0; 3], 0.18);
             let mime = if e.is_dir { String::new() } else { memrium_de::mimeapps::describe(&memrium_de::mimeapps::mime_of(&e.path)) };
@@ -239,6 +268,7 @@ impl FilesApp {
         }
 
         // ---- the context menu, over everything
+        self.menu_pictures(host);
         if let (Some(m), Some(held)) = (self.menu.as_mut(), held) {
             let out = m.draw(ui, held, size);
             host.redraw |= m.animating();
@@ -299,28 +329,89 @@ impl FilesApp {
             ViewMode::Details => (usable_w, self.prefs.row_h),
             ViewMode::Icons => (self.prefs.icon_size + 44.0, self.prefs.icon_size + 50.0),
             ViewMode::Compact => (236.0, self.prefs.row_h - 2.0),
+            ViewMode::Gallery => (usable_w, 1.0),
         };
-        let cols = if details { 1 } else { ((usable_w / cell_w).floor() as usize).max(1) };
+        let gallery = self.prefs.view == ViewMode::Gallery;
+        let cols = if gallery {
+            self.prefs.gallery_cols.clamp(gallery::MIN_COLS, gallery::MAX_COLS) as usize
+        } else if details {
+            1
+        } else {
+            ((usable_w / cell_w).floor() as usize).max(1)
+        };
         self.cols = cols;
         let rows = n.div_ceil(cols);
+        let mut groups = Vec::new();
+        if gallery {
+            groups = gallery::groups(&self.entries, &self.shown);
+            self.gallery.layout = gallery::layout(&groups, usable_w, cols as u32);
+            // another number of columns: the tiles glide from where they were, the first one on screen staying in view
+            let g = &mut self.gallery;
+            if g.cols != 0 && g.cols != cols as u32 {
+                let old = gallery::layout(&groups, usable_w, g.cols);
+                if let Some(i) = old.rects.iter().position(|r| r[1] + r[3] > g.offset) {
+                    if g.offset > 1.0 {
+                        self.scroll += g.layout.rects[i][1] - old.rects[i][1];
+                    }
+                }
+                (g.from, g.from_offset, g.t) = (g.cols, g.offset, 0.0);
+            } else if g.cols == 0 {
+                g.t = 1.0;
+            }
+            g.cols = cols as u32;
+        }
         if std::mem::take(&mut self.reveal) {
             if let Some(c) = self.cursor {
-                widgets::reveal(&mut self.scroll, (c / cols) as f32 * cell_h, (c / cols + 1) as f32 * cell_h + 8.0, list[3]);
+                match self.gallery.layout.rects.get(c).filter(|_| gallery) {
+                    Some(r) => widgets::reveal(&mut self.scroll, r[1] - gallery::HEAD - 4.0, r[1] + r[3] + 8.0, list[3]),
+                    None => widgets::reveal(&mut self.scroll, (c / cols) as f32 * cell_h, (c / cols + 1) as f32 * cell_h + 8.0, list[3]),
+                }
             }
         }
         self.rects.clear();
         let (size_x, date_x, kind_x, edge) = self.columns(list);
         let mixed = self.mixed();
         let home = fsops::home();
-        let area = widgets::scroll_area(ui, list, rows as f32 * cell_h + 8.0, &mut self.scroll);
+        let content = if gallery { self.gallery.layout.height } else { rows as f32 * cell_h + 8.0 };
+        let area = widgets::scroll_area(ui, list, content, &mut self.scroll);
         let offset = area.offset;
+        // what is drawn, with its rectangle in the content
+        let mut cells: Vec<(usize, [f32; 4])> = Vec::new();
+        if gallery {
+            let g = &mut self.gallery;
+            g.offset = offset;
+            let from = (g.t < 1.0).then(|| gallery::layout(&groups, usable_w, g.from));
+            if from.is_some() {
+                g.t = (g.t + ui.dt() * 5.0).min(1.0);
+                host.redraw = true;
+            }
+            let k = 1.0 - (1.0 - g.t).powi(3);
+            for (i, r) in g.layout.rects.iter().enumerate() {
+                let mut c = *r;
+                if let Some(old) = from.as_ref().and_then(|f| f.rects.get(i)) {
+                    // both ends as seen on screen
+                    let was = [old[0], old[1] - g.from_offset + offset, old[2], old[3]];
+                    for (v, w) in c.iter_mut().zip(was) {
+                        *v = w + (*v - w) * k;
+                    }
+                }
+                if c[1] + c[3] > offset && c[1] < offset + list[3] {
+                    cells.push((i, [list[0] + 8.0 + c[0], c[1], c[2], c[3]]));
+                }
+            }
+        } else {
+            for row in area.rows(cell_h, rows) {
+                for i in row * cols..((row + 1) * cols).min(n) {
+                    cells.push((i, self.cell(i, list, cols, cell_w, cell_h)));
+                }
+            }
+        }
         let square = self.prefs.selection_row && details && !dol;
         let radius = if self.prefs.selection_row && !dol { 4.0 } else { 9.0 };
         let mut on_entry = false;
-        for row in area.rows(cell_h, rows) {
-            for i in row * cols..((row + 1) * cols).min(n) {
+        {
+            for (i, c) in cells {
                 let e = self.at(i).clone();
-                let c = self.cell(i, list, cols, cell_w, cell_h);
                 let r = [c[0], area.y(c[1]), c[2], c[3]];
                 self.rects.push((i, r));
                 let hov = area.hit(ui, r);
@@ -329,7 +420,9 @@ impl FilesApp {
                 let cut = self.fm.cut && self.fm.clip.contains(&e.path);
                 let a = if cut || e.hidden { 0.55 } else { 1.0 };
                 let sel_r = [r[0] + 1.0, r[1], r[2] - 2.0, r[3]];
-                if drop_hot == Some(&e.path) && e.is_dir {
+                if gallery {
+                    // (the tiles draw their own selection, over the picture)
+                } else if drop_hot == Some(&e.path) && e.is_dir {
                     ui.fill(sel_r, radius, accent, 0.4);
                 } else if dol {
                     crate::dolphin::row(ui, sel_r, 30_000 + i as u64, hov, selected, self.cursor == Some(i));
@@ -341,6 +434,15 @@ impl FilesApp {
                 }
                 let editing = self.renaming.as_ref() == Some(&e.path);
                 match self.prefs.view {
+                    ViewMode::Gallery => {
+                        let look = Tile { hov, selected, cursor: self.cursor == Some(i), drop: drop_hot == Some(&e.path) && e.is_dir, alpha: a };
+                        if let Some((field, mut buf)) = self.gallery_tile(ui, &e, r, look, editing) {
+                            if ui.text_field(field, "rename", &mut buf) {
+                                renamed = Some((e.path.clone(), buf.clone()));
+                            }
+                            self.rename_buf = buf;
+                        }
+                    }
                     ViewMode::Icons => {
                         let side = self.prefs.icon_size * 0.92;
                         let (cx, cy) = (r[0] + r[2] / 2.0, r[1] + 8.0 + self.prefs.icon_size / 2.0);
@@ -416,6 +518,11 @@ impl FilesApp {
                 }
             }
         }
+        if gallery {
+            for (y, g) in self.gallery.layout.heads.iter().filter(|(y, _)| y + gallery::HEAD > offset && *y < offset + list[3]) {
+                ui.text_raw(list[0] + 10.0, area.y(*y) + 24.0, &g.title(), 14.0, true, ink, 0.9, Align::Left);
+            }
+        }
         // the rubber band, drawn in the list's content so it scrolls with it
         if let Some(b) = self.band {
             let my = ui.mouse[1].clamp(list[1] - 40.0, list[1] + list[3] + 40.0);
@@ -447,7 +554,11 @@ impl FilesApp {
                 let mut sel = self.band_base.clone();
                 for i in 0..n {
                     let p = &self.entries[self.shown[i]].path;
-                    if meets(self.cell(i, list, cols, cell_w, cell_h)) && !sel.contains(p) {
+                    let c = match self.gallery.layout.rects.get(i).filter(|_| gallery) {
+                        Some(r) => [list[0] + 8.0 + r[0], r[1], r[2], r[3]],
+                        None => self.cell(i, list, cols, cell_w, cell_h),
+                    };
+                    if meets(c) && !sel.contains(p) {
                         sel.push(p.clone());
                     }
                 }
@@ -493,6 +604,66 @@ impl FilesApp {
             ui.glyph(list[0] + list[2] / 2.0, list[1] + 70.0, 40.0, glyph, ink, 0.25);
             ui.text_raw(list[0] + list[2] / 2.0, list[1] + 118.0, &msg, 14.0, false, ink, 0.55, Align::Center);
         }
+    }
+
+    /// One entry of the gallery: a folder's card, or a tile filled with the picture (else the file's icon). The name
+    /// shows under the pointer. When it is being renamed: where the field goes and its text.
+    fn gallery_tile(&mut self, ui: &mut Ui<'_>, e: &fsops::Entry, r: [f32; 4], look: Tile, editing: bool) -> Option<([f32; 4], String)> {
+        let (ink, accent) = (ui.ink, ui.accent);
+        let a = look.alpha;
+        let field;
+        if e.is_dir {
+            if look.drop {
+                ui.fill(r, 10.0, accent, 0.4);
+            } else if look.selected {
+                ui.fill(r, 10.0, accent, 0.24);
+            } else {
+                ui.fill(r, 10.0, ink, if look.hov { 0.1 } else { 0.055 });
+            }
+            self.paint_icon(ui, e, r[0] + 24.0, r[1] + r[3] / 2.0, 28.0, false, a);
+            if !editing {
+                let name = fit(ui, e.title(), 13.0, false, r[2] - 54.0);
+                ui.text_raw(r[0] + 46.0, r[1] + r[3] / 2.0 + 4.6, &name, 13.0, look.selected, ink, 0.95 * a, Align::Left);
+            }
+            field = [r[0] + 42.0, r[1] + 10.0, r[2] - 46.0, 24.0];
+            if look.cursor {
+                outline(ui, r, accent, 0.8);
+            }
+        } else {
+            match self.icons.tile(e) {
+                Some(t) => ui.picture(r, &t.pic, [0.0, 0.0, t.pic.w as f32, t.pic.h as f32], a),
+                None => {
+                    ui.fill(r, 0.0, ink, 0.055);
+                    let side = (r[2] * 0.55).min(96.0);
+                    self.paint_icon(ui, e, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, side, false, a);
+                }
+            }
+            if e.kind == fsops::Kind::Video {
+                // (how long it runs is not known without opening it: a play mark)
+                let b = [r[0] + 6.0, r[1] + 6.0, 22.0, 22.0];
+                ui.fill(b, 11.0, [0.0; 3], 0.55);
+                ui.glyph(b[0] + 11.5, b[1] + 11.0, 11.0, "play", [1.0; 3], 0.95);
+            }
+            if look.hov && !editing {
+                let bar = [r[0], r[1] + r[3] - 22.0, r[2], 22.0];
+                ui.fill(bar, 0.0, [0.0; 3], 0.55);
+                let name = fit(ui, e.title(), 11.5, false, r[2] - 10.0);
+                ui.text_raw(r[0] + r[2] / 2.0, bar[1] + 15.0, &name, 11.5, false, [1.0; 3], 0.95, Align::Center);
+            }
+            if look.selected {
+                ui.fill(r, 0.0, accent, 0.18);
+                for edge in [[r[0], r[1], r[2], 3.0], [r[0], r[1] + r[3] - 3.0, r[2], 3.0], [r[0], r[1] + 3.0, 3.0, r[3] - 6.0], [r[0] + r[2] - 3.0, r[1] + 3.0, 3.0, r[3] - 6.0]] {
+                    ui.fill(edge, 0.0, accent, 1.0);
+                }
+                let c = [r[0] + r[2] - 25.0, r[1] + 7.0, 18.0, 18.0];
+                ui.fill(c, 9.0, accent, 1.0);
+                ui.glyph(c[0] + 9.0, c[1] + 9.0, 12.0, "check", [1.0; 3], 1.0);
+            } else if look.cursor {
+                outline(ui, r, accent, 0.9);
+            }
+            field = [r[0] + 2.0, r[1] + r[3] - 26.0, r[2] - 4.0, 24.0];
+        }
+        editing.then(|| (field, self.rename_buf.clone()))
     }
 
     fn draw_header(&mut self, ui: &mut Ui<'_>, l: &Lay) {
@@ -635,7 +806,7 @@ impl FilesApp {
             ("trash-2", sel_n > 0 && !dialog, if self.in_trash() { cmd::DELETE_FOREVER } else { cmd::TRASH }),
             ("search", true, crate::actions::FIND),
             (if self.prefs.show_hidden { "eye" } else { "eye-off" }, true, cmd::HIDDEN),
-            (match self.prefs.view { ViewMode::Icons => "layout-grid", ViewMode::Details => "list", ViewMode::Compact => "columns-2" }, true, 0),
+            (match self.prefs.view { ViewMode::Icons => "layout-grid", ViewMode::Details => "list", ViewMode::Compact => "columns-2", ViewMode::Gallery => "image" }, true, 0),
         ];
         let actions_w = buttons.len() as f32 * 32.0 + 8.0;
         let actions_x = (w - actions_w - 14.0 - room[1]).max(pill_x + 120.0);
@@ -690,11 +861,12 @@ impl FilesApp {
         }
         match chosen {
             Some(0) => {
-                self.prefs.view = match self.prefs.view {
+                self.set_view(match self.prefs.view {
                     ViewMode::Icons => ViewMode::Details,
                     ViewMode::Details => ViewMode::Compact,
-                    ViewMode::Compact => ViewMode::Icons,
-                };
+                    ViewMode::Compact => ViewMode::Gallery,
+                    ViewMode::Gallery => ViewMode::Icons,
+                });
                 self.save_prefs();
             }
             Some(id) => self.command(id, host),
@@ -775,7 +947,7 @@ impl FilesApp {
         }
         let status = fit(ui, &status, 12.0, false, l.status[2] - 130.0);
         ui.text_raw(l.status[0] + 18.0, foot_y - 9.0, &status, 12.0, false, ink, 0.6, Align::Left);
-        if self.prefs.view == ViewMode::Icons {
+        if matches!(self.prefs.view, ViewMode::Icons | ViewMode::Gallery) {
             for (i, (icon, id)) in [("minus", crate::actions::ZOOM_OUT), ("plus", crate::actions::ZOOM_IN)].into_iter().enumerate() {
                 if icon_button(ui, l.w - 56.0 + i as f32 * 30.0, foot_y - 14.0, icon, true) {
                     self.command(id, host);
@@ -784,7 +956,8 @@ impl FilesApp {
         }
     }
 
-    /// The icon of an entry: the theme's picture (or the thumbnail), else the Lucide glyph of its kind.
+    /// The icon of an entry: the theme's picture (or the thumbnail), else the Lucide glyph of its kind; and the spots of
+    /// its tags over the lower right corner.
     pub fn paint_icon(&mut self, ui: &mut Ui<'_>, e: &fsops::Entry, cx: f32, cy: f32, side: f32, thumb: bool, a: f32) {
         match self.icons.get(e, thumb) {
             Some(i) => {
@@ -792,6 +965,18 @@ impl FilesApp {
                 ui.picture([cx - side / 2.0, cy - side / 2.0, side, side], &i.pic, [0.0, 0.0, pw, ph], a);
             }
             None => ui.glyph(cx, cy, (side * 0.8).max(16.0), e.kind.icon(), e.kind.tint(ui.accent), a),
+        }
+        let tags = self.icons.tags(e);
+        if !tags.is_empty() {
+            let d = (side * 0.2).clamp(7.0, 14.0);
+            let ring = if ui.dark { [0.12, 0.12, 0.14] } else { [1.0; 3] };
+            // the spots overlap as Finder's do, the first on top
+            for (k, t) in tags.iter().enumerate().take(3).rev() {
+                let x = cx + side / 2.0 - d - k as f32 * d * 0.6;
+                let y = cy + side / 2.0 - d;
+                ui.fill([x - 1.5, y - 1.5, d + 3.0, d + 3.0], (d + 3.0) / 2.0, ring, a);
+                ui.fill([x, y, d, d], d / 2.0, fsops::tag_colour(t), a);
+            }
         }
     }
 
@@ -880,6 +1065,11 @@ impl FilesApp {
                 chebrium::i18n::trf("{} folders, {} files", &[dirs.to_string(), files.to_string()])
             };
         }
+        // Dolphin names the one thing selected: "photo.png (PNG image, 7.3 MiB)"
+        if let ([e], true) = (sel.as_slice(), self.dolphin()) {
+            let kind = if e.is_dir { chebrium::i18n::tr("Folder").into_owned() } else { memrium_de::mimeapps::describe(&memrium_de::mimeapps::mime_of(&e.path)) };
+            return if e.is_dir { chebrium::i18n::trf("{} ({})", &[e.title().to_string(), kind]) } else { chebrium::i18n::trf("{} ({}, {})", &[e.title().to_string(), kind, fsops::human_size(e.size)]) };
+        }
         let size: u64 = sel.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
         if size > 0 {
             chebrium::i18n::trf("{} selected, {}", &[sel.len().to_string(), fsops::human_size(size)])
@@ -909,6 +1099,16 @@ impl FilesApp {
         }
         x -= 8.0 + 90.0;
         cancel |= ui.button([x, by, 90.0, 32.0], "Cancel", false);
+        let mut paste = false;
+        if self.chooser.as_ref().is_some_and(|c| c.mode == Mode::Open) {
+            x -= 8.0 + 104.0;
+            if self.fm.can_paste() {
+                paste = ui.icon_button([x, by, 104.0, 32.0], "clipboard-paste", "Paste", false);
+            } else {
+                ui.fill([x, by, 104.0, 32.0], 8.0, ink, 0.06);
+                ui.text(x + 52.0, by + 20.5, "Paste", 12.5, false, ink, 0.3, Align::Center);
+            }
+        }
         if let Some(name) = filter_name {
             x -= 8.0 + 190.0;
             let shown = fit(ui, &name, 12.5, false, 150.0);
@@ -947,6 +1147,9 @@ impl FilesApp {
         if ok {
             self.accept();
         }
+        if paste {
+            self.paste_choose();
+        }
         host.redraw |= name_changed || cycle;
     }
 
@@ -958,39 +1161,16 @@ impl FilesApp {
         places.extend(self.bookmarks.iter().filter(|b| !self.places.iter().any(|p| p.path == b.path)).map(|b| (b.label.clone(), "bookmark", b.path.clone())));
         let sys = |want: &dyn Fn(&PathBuf) -> bool| -> Vec<(String, &'static str, PathBuf)> { self.system.iter().filter(|p| want(&p.path)).map(|p| (chebrium::i18n::tr(p.name).into_owned(), p.icon, p.path.clone())).collect() };
         places.extend(sys(&|p| *p == trash));
-        vec![("Places", places), ("Recent", sys(&|p| crate::places::is_recent(p))), ("System", sys(&|p| fsops::is_computer(p) || p.as_os_str() == "/"))]
+        // (a tag's row has the glyph "tag-dot": the spot of its colour is drawn instead, see `side_glyph`)
+        let tags = self.tags_used.iter().map(|t| (t.clone(), "tag-dot", crate::places::tag_place(t))).collect();
+        vec![("Places", places), ("Recent", sys(&|p| crate::places::is_recent(p))), ("Tags", tags), ("System", sys(&|p| fsops::is_computer(p) || p.as_os_str() == "/"))]
     }
 
-    fn draw_sidebar(&mut self, ui: &mut Ui<'_>, h: f32, side_w: f32, drop_hot: Option<&PathBuf>, host: &mut Host) {
-        let (ink, accent, dark) = (ui.ink, ui.accent, ui.dark);
-        let paper = if dark { [0.0; 3] } else { [1.0; 3] };
-        let panel = [8.0, 8.0, side_w - 16.0, h - 16.0];
-        ui.fill(panel, 18.0, paper, if dark { 0.06 } else { 0.42 });
-        ui.fill([panel[0], panel[1], panel[2], 1.0], 0.0, [1.0; 3], if dark { 0.05 } else { 0.5 });
-        // the rows: (name, icon, path, rectangle), the groups with their small headers
-        let mut rows: Vec<(String, &'static str, PathBuf, [f32; 4])> = Vec::new();
-        let mut headers: Vec<(String, f32)> = Vec::new();
-        let mut y = 56.0;
-        let sidebar_headers = self.prefs.sidebar_headers;
-        for (title, group) in self.side_groups() {
-            if group.is_empty() {
-                continue;
-            }
-            if sidebar_headers {
-                headers.push((chebrium::i18n::tr(title).to_uppercase(), y + 8.0));
-                y += 24.0;
-            }
-            for (name, icon, path) in group {
-                rows.push((name, icon, path, [16.0, y, side_w - 32.0, 32.0]));
-                y += 34.0;
-            }
-            y += 6.0;
-        }
-        self.place_rects = rows.iter().map(|(_, _, p, r)| (p.clone(), *r)).collect();
-        // one highlight glides to the place the window is in (the way the shell's menus do)
-        match rows.iter().find(|(_, _, p, _)| *p == self.cwd) {
-            Some((_, _, _, r)) => {
-                for (s, v) in self.side_hl.iter_mut().zip(*r) {
+    /// The sidebar's one highlight: it glides on springs to the row of the place the window is in (`None` fades it out).
+    pub fn glide_highlight(&mut self, ui: &mut Ui<'_>, host: &mut Host, target: Option<[f32; 4]>) {
+        match target {
+            Some(r) => {
+                for (s, v) in self.side_hl.iter_mut().zip(r) {
                     s.target = v;
                 }
                 self.side_hl[4].target = 1.0;
@@ -1011,9 +1191,41 @@ impl FilesApp {
         host.redraw |= self.side_hl.iter().any(|s| !s.at_rest());
         let a = self.side_hl[4].x.clamp(0.0, 1.0);
         let [hx, hy, hw, hh] = [self.side_hl[0].x, self.side_hl[1].x, self.side_hl[2].x.max(0.0), self.side_hl[3].x.max(0.0)];
-        ui.fill([hx, hy, hw, hh], 10.0, ink, 0.09 * a);
+        let ink = ui.ink;
+        ui.fill([hx, hy, hw, hh], 8.0, ink, 0.09 * a);
+    }
+
+    fn draw_sidebar(&mut self, ui: &mut Ui<'_>, h: f32, side_w: f32, drop_hot: Option<&PathBuf>, host: &mut Host) {
+        let (ink, accent, dark) = (ui.ink, ui.accent, ui.dark);
+        let paper = if dark { [0.0; 3] } else { [1.0; 3] };
+        let panel = [8.0, 8.0, side_w - 16.0, h - 16.0];
+        ui.fill(panel, 18.0, paper, if dark { 0.06 } else { 0.42 });
+        ui.fill([panel[0], panel[1], panel[2], 1.0], 0.0, [1.0; 3], if dark { 0.05 } else { 0.5 });
+        // the rows: (name, icon, path, rectangle), the groups with their small headers
+        let mut rows: Vec<(String, &'static str, PathBuf, [f32; 4])> = Vec::new();
+        let mut headers: Vec<(String, f32)> = Vec::new();
+        let mut y = 56.0;
+        let sidebar_headers = self.prefs.sidebar_headers;
+        for (title, group) in self.side_groups() {
+            if group.is_empty() {
+                continue;
+            }
+            if sidebar_headers {
+                headers.push((chebrium::i18n::tr(title).to_uppercase(), y + 6.0));
+                y += SIDE_HEAD;
+            }
+            for (name, icon, path) in group {
+                rows.push((name, icon, path, [14.0, y, side_w - 28.0, SIDE_ROW]));
+                y += SIDE_STEP;
+            }
+            y += SIDE_GAP;
+        }
+        self.place_rects = rows.iter().map(|(_, _, p, r)| (p.clone(), *r)).collect();
+        // one highlight glides to the place the window is in (the way the shell's menus do)
+        let here = rows.iter().find(|(_, _, p, _)| *p == self.cwd).map(|(_, _, _, r)| *r);
+        self.glide_highlight(ui, host, here);
         for (t, ty) in headers {
-            ui.text_raw(26.0, ty + 4.0, &t, 10.5, true, ink, 0.4, Align::Left);
+            ui.text_raw(23.0, ty + 4.0, &t, 10.0, true, ink, 0.4, Align::Left);
         }
         let mut go = None;
         for (i, (name, icon, path, r)) in rows.iter().enumerate() {
@@ -1021,40 +1233,44 @@ impl FilesApp {
             let hov = ui.hit(*r);
             let wash = ui.ease(40_000 + i as u64, if hov { 1.0 } else { 0.0 }, 22.0);
             if drop_hot == Some(path) {
-                ui.fill(*r, 10.0, accent, 0.4);
+                ui.fill(*r, 8.0, accent, 0.4);
             } else {
-                ui.fill(*r, 10.0, ink, 0.07 * wash * if here { 0.0 } else { 1.0 });
+                ui.fill(*r, 8.0, ink, 0.07 * wash * if here { 0.0 } else { 1.0 });
             }
-            ui.glyph(r[0] + 18.0, r[1] + r[3] / 2.0, 16.0, icon, accent, 1.0);
-            let label = fit(ui, name, 13.5, here, r[2] - 50.0);
-            ui.text_raw(r[0] + 40.0, r[1] + r[3] / 2.0 + 4.8, &label, 13.5, here, ink, 0.95, Align::Left);
+            side_glyph(ui, r[0] + 15.0, r[1] + r[3] / 2.0, SIDE_ICON, icon, name, accent);
+            let label = fit(ui, name, SIDE_TEXT, here, r[2] - 38.0);
+            ui.text_raw(r[0] + 31.0, r[1] + r[3] / 2.0 + 4.4, &label, SIDE_TEXT, here, ink, 0.95, Align::Left);
             if ui.click && hov {
                 go = Some(path.clone());
             }
         }
         // the mounted disks at the bottom, each with a bar of how full it is
-        const DEV_H: f32 = 46.0;
+        const DEV_H: f32 = 30.0;
         let floor = y + 8.0;
         let fits = (((h - 16.0 - 8.0 - 20.0 - floor) / DEV_H).floor().max(0.0) as usize).min(self.devices.len());
         let mut dev_go = None;
         if fits > 0 {
             let top = h - 16.0 - 8.0 - fits as f32 * DEV_H;
-            ui.text(24.0, top - 6.0, "DEVICES", 10.5, false, ink, 0.45, Align::Left);
+            ui.text(22.0, top - 6.0, "DEVICES", 10.0, false, ink, 0.45, Align::Left);
             for (i, d) in self.devices.iter().take(fits).enumerate() {
-                let r = [16.0, top + i as f32 * DEV_H, side_w - 32.0, DEV_H - 4.0];
+                let r = [14.0, top + i as f32 * DEV_H, side_w - 28.0, DEV_H - 1.0];
+                // a phone does not say how full it is: no line, the name stays in the middle
+                let mid = r[1] + r[3] / 2.0 - if d.total > 0 { 2.0 } else { 0.0 };
                 let hov = ui.hit(r);
                 let wash = ui.ease(41_000 + i as u64, if hov { 1.0 } else { 0.0 }, 22.0);
                 let here = self.cwd == d.path;
-                ui.fill(r, 10.0, ink, if here { 0.09 } else { 0.07 * wash });
-                ui.glyph(r[0] + 18.0, r[1] + 14.0, 16.0, "hard-drive", accent, 1.0);
-                let label = fit(ui, &d.label, 13.0, here, r[2] - 50.0);
-                ui.text_raw(r[0] + 40.0, r[1] + 18.8, &label, 13.0, here, ink, 0.95, Align::Left);
+                ui.fill(r, 8.0, ink, if here { 0.09 } else { 0.07 * wash });
+                ui.glyph(r[0] + 15.0, mid, SIDE_ICON, fsops::device_glyph(&d.path), accent, 1.0);
+                let label = fit(ui, &d.label, SIDE_TEXT, here, r[2] - 38.0);
+                ui.text_raw(r[0] + 31.0, mid + 4.4, &label, SIDE_TEXT, here, ink, 0.95, Align::Left);
                 let used = if d.total > 0 { (1.0 - d.free as f32 / d.total as f32).clamp(0.0, 1.0) } else { 0.0 };
-                let bar = [r[0] + 12.0, r[1] + r[3] - 11.0, r[2] - 24.0, 5.0];
-                ui.fill(bar, 2.5, ink, 0.12);
+                let bar = [r[0] + 31.0, r[1] + r[3] - 5.0, r[2] - 41.0, 2.0];
+                if d.total > 0 {
+                    ui.fill(bar, 1.25, ink, 0.12);
+                }
                 if used > 0.0 {
                     let col = if used > 0.9 { [0.92, 0.3, 0.27] } else { accent };
-                    ui.fill([bar[0], bar[1], (bar[2] * used).max(5.0), bar[3]], 2.5, col, 1.0);
+                    ui.fill([bar[0], bar[1], (bar[2] * used).max(2.5), bar[3]], 1.25, col, 1.0);
                 }
                 if ui.click && hov {
                     dev_go = Some(d.path.clone());
@@ -1069,7 +1285,7 @@ impl FilesApp {
     // ---------------------------------------------------------------- the cards
 
     /// A plain card over the window: its rectangle (a shadow and the paper drawn).
-    fn card(&mut self, ui: &mut Ui<'_>, size: [f32; 2], cw: f32, ch: f32, key: u64) -> [f32; 4] {
+    pub(crate) fn card(&mut self, ui: &mut Ui<'_>, size: [f32; 2], cw: f32, ch: f32, key: u64) -> [f32; 4] {
         let [w, h] = size;
         let t = ui.ease(key, 1.0, 18.0);
         ui.fill([0.0, 0.0, w, h], 0.0, [0.0; 3], 0.22 * t);
@@ -1270,5 +1486,15 @@ impl FilesApp {
             crate::quicklook::Action::None => {}
         }
         host.redraw |= act_done;
+    }
+}
+
+/// The glyph of a row of the sidebar; a tag's row has the spot of its colour instead.
+pub fn side_glyph(ui: &mut Ui<'_>, cx: f32, cy: f32, size: f32, glyph: &str, name: &str, accent: [f32; 3]) {
+    if glyph == "tag-dot" {
+        let d = size * 0.7;
+        ui.fill([cx - d / 2.0, cy - d / 2.0, d, d], d / 2.0, fsops::tag_colour(name), 1.0);
+    } else {
+        ui.glyph(cx, cy, size, glyph, accent, 1.0);
     }
 }
