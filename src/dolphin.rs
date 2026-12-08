@@ -14,8 +14,8 @@ use chebrium::chrome;
 use chebrium::draw::Align;
 use chebrium::ui::{Cursor, Ui};
 use chebrium::widgets::{self, fit};
-use memrium_de::files::{cmd, ViewMode};
-use memrium_de::fsops;
+use memrium_core::files::{cmd, ViewMode};
+use memrium_core::fsops;
 use std::path::PathBuf;
 
 pub const TOOL_H: f32 = 52.0;
@@ -74,7 +74,7 @@ fn tool(ui: &mut Ui<'_>, r: [f32; 4], glyph: &str, enabled: bool, on: bool, key:
     let hov = enabled && ui.hit(r);
     let wash = ui.ease(key, if hov { 1.0 } else { 0.0 }, 24.0);
     if on {
-        ui.fill(r, r[3] / 2.0, accent, 0.22);
+        widgets::on_plate(ui, r, r[3] / 2.0, 0.22, 1.0);
     } else if wash > 0.01 {
         ui.fill(r, r[3] / 2.0, ink, 0.08 * wash);
     }
@@ -471,7 +471,7 @@ impl FilesApp {
                 y += SIDE_HEAD;
             }
             for d in &self.devices {
-                rows.push((d.label.clone(), memrium_de::fsops::device_glyph(&d.path), d.path.clone(), [x, y, w, row_h + 4.0], true));
+                rows.push((d.label.clone(), memrium_core::fsops::device_glyph(&d.path), d.path.clone(), [x, y, w, row_h + 4.0], true));
                 y += SIDE_STEP + 4.0;
             }
         }
@@ -583,7 +583,7 @@ impl FilesApp {
                 facts.extend(p.facts.clone());
             }
         } else {
-            facts.push(("Type".into(), memrium_de::mimeapps::describe(&memrium_de::mimeapps::mime_of(&e.path))));
+            facts.push(("Type".into(), memrium_core::mimeapps::describe(&memrium_core::mimeapps::mime_of(&e.path))));
             facts.push(("Size".into(), fsops::human_size(e.size)));
             if let Some(p) = &preview {
                 facts.extend(p.facts.iter().filter(|(k, _)| k != "Size" && k != "Type").cloned());
