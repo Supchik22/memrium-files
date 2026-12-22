@@ -434,6 +434,32 @@ fn the_cards_draw() {
     rig.app.select_only(i);
     rig.settle(30);
     rig.shot("quicklook-picture");
+    // a folder lists what is in it (an empty one says so)
+    std::fs::create_dir_all(dir.join("Projects/docs")).unwrap();
+    for (n, body) in [("main.rs", "fn main() {}"), ("README.md", "# hi"), ("Cargo.toml", "[package]"), ("logo.png", "x"), ("big.zip", "xxxxxxxxxxxxxxxxxxxxxxxx")] {
+        std::fs::write(dir.join("Projects").join(n), body).unwrap();
+    }
+    let none = memrium_quicklook::make(&Entry { name: "Music".into(), path: dir.join("Music"), is_dir: true, size: 0, modified: 0, hidden: false, kind: memrium_core::fsops::Kind::Dir, app: None });
+    assert!(none.list.is_some_and(|(r, m)| r.is_empty() && m == 0));
+    rig.app.reload();
+    rig.settle(5);
+    let i = (0..rig.app.shown_len()).find(|&i| rig.app.at(i).name == "Projects").unwrap();
+    rig.app.select_only(i);
+    rig.settle(30);
+    rig.shot("quicklook-folder");
+    let made = memrium_quicklook::make(rig.app.at(i));
+    let (rows, more) = made.list.expect("a folder lists its things");
+    assert!(!rows.is_empty() && more == 0 && made.pic.is_none() && made.text.is_none());
+    assert!(rows.windows(2).all(|w| w[0].is_dir >= w[1].is_dir), "folders come first");
+    // a Markdown file is drawn as a page
+    std::fs::write(dir.join("README.md"), "# Title\n\nSome **bold** text and a [link](https://example.com).\n\n- [x] done\n- [ ] todo\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```rust\nfn main() {}\n```\n").unwrap();
+    rig.app.reload();
+    rig.settle(5);
+    let i = (0..rig.app.shown_len()).find(|&i| rig.app.at(i).name == "README.md").unwrap();
+    rig.app.select_only(i);
+    rig.settle(30);
+    rig.shot("quicklook-markdown");
+    assert!(memrium_quicklook::make(rig.app.at(i)).markdown.is_some());
     rig.app.quick = false;
     // a copy that asks about a taken name, with its progress card under the question
     std::fs::write(dir.join("Projects").join("notes.md"), "other").unwrap();
@@ -611,5 +637,75 @@ fn the_gallery_draws_and_selects() {
     let path = rig.app.at(first_file).path.clone();
     rig.app.set_view(ViewMode::Details);
     assert_eq!(rig.app.at(rig.app.cursor.unwrap()).path, path);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ctrl_and_the_wheel_zoom_the_list_and_quick_look_and_the_plain_wheel_does_not() {
+    let dir = sample("wheel");
+    std::fs::write(dir.join("README.md"), "# Title\n\ntext\n").unwrap();
+    let mut app = FilesApp::new(dir.clone(), None);
+    app.prefs = memrium_core::files::FilesPrefs::preset("Dolphin");
+    app.prefs.view = memrium_core::files::ViewMode::Icons;
+    app.reload();
+    let mut rig = Rig::new(app, false);
+    rig.settle(5);
+    let over = [rig.app.list_rect[0] + rig.app.list_rect[2] / 2.0, rig.app.list_rect[1] + rig.app.list_rect[3] / 2.0];
+    rig.state.pointer_move(over);
+    rig.frame();
+    let before = rig.app.prefs.icon_size;
+    // the wheel alone: the icons keep their size
+    rig.state.pointer_scroll(-40.0);
+    rig.frame();
+    assert_eq!(rig.app.prefs.icon_size, before);
+    // with Ctrl, up makes them bigger and down smaller
+    rig.state.mods.ctrl = true;
+    rig.state.pointer_scroll(-120.0);
+    rig.frame();
+    let bigger = rig.app.prefs.icon_size;
+    assert!(bigger > before, "{before} -> {bigger}");
+    // a notch is a whole step to the next size: two notches, two steps
+    rig.state.pointer_scroll(-30.0);
+    rig.frame();
+    rig.state.pointer_scroll(-30.0);
+    rig.frame();
+    assert!(rig.app.prefs.icon_size > bigger);
+    rig.app.zoom_step(0);
+    assert_eq!(rig.app.prefs.icon_size, memrium_core::files::FilesPrefs::preset("Dolphin").icon_size);
+    let bigger = rig.app.prefs.icon_size;
+    rig.state.pointer_scroll(-120.0);
+    rig.frame();
+    rig.state.pointer_scroll(240.0);
+    rig.frame();
+    assert!(rig.app.prefs.icon_size < bigger);
+    // past the smallest icons the wheel goes on to the compact list and the table, and back
+    use memrium_core::files::ViewMode;
+    rig.app.set_view(ViewMode::Icons);
+    rig.app.prefs.icon_size = 40.0;
+    rig.app.zoom_step(-1);
+    assert_eq!(rig.app.prefs.view, ViewMode::Compact);
+    rig.app.zoom_step(-1);
+    assert_eq!(rig.app.prefs.view, ViewMode::Details);
+    rig.app.zoom_step(-1);
+    assert_eq!(rig.app.prefs.view, ViewMode::Details, "the table is the end of it");
+    rig.app.zoom_step(1);
+    rig.app.zoom_step(1);
+    assert_eq!((rig.app.prefs.view, rig.app.prefs.icon_size), (ViewMode::Icons, 40.0));
+    rig.app.zoom_step(1);
+    assert_eq!(rig.app.prefs.icon_size, 48.0);
+    // in Quick Look the same turns the text size
+    rig.app.prefs.view = memrium_core::files::ViewMode::Details;
+    let i = (0..rig.app.shown_len()).find(|&i| rig.app.at(i).name == "README.md").unwrap();
+    rig.state.mods.ctrl = false;
+    rig.app.select_only(i);
+    rig.app.toggle_quick();
+    rig.settle(30);
+    assert_eq!(rig.app.quick_zoom, 1.0);
+    rig.state.mods.ctrl = true;
+    rig.state.pointer_move([W as f32 / 2.0, H as f32 / 2.0]);
+    rig.frame();
+    rig.state.pointer_scroll(-120.0);
+    rig.frame();
+    assert!(rig.app.quick_zoom > 1.0, "{}", rig.app.quick_zoom);
     let _ = std::fs::remove_dir_all(&dir);
 }

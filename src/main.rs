@@ -17,7 +17,6 @@ mod gallery;
 mod icons;
 mod jobs;
 mod places;
-mod quicklook;
 mod search;
 mod view;
 mod watch;
@@ -31,6 +30,7 @@ use chebrium::ui::Ui;
 use chooser::{Chooser, Mode};
 use memrium_core::files::{cmd, FilesPrefs, ViewMode};
 use memrium_core::fsops::{self, Entry, Fm};
+use memrium_core::userdirs::{self, Dir};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -44,10 +44,12 @@ pub(crate) struct Place {
 fn places_list() -> (Vec<Place>, Vec<Place>) {
     let home = fsops::home();
     let mut user = vec![Place { name: "Home", icon: "house", path: home.clone() }];
-    for (name, icon, dir) in [("Desktop", "monitor", "Desktop"), ("Documents", "file-text", "Documents"), ("Downloads", "download", "Downloads"), ("Pictures", "image", "Pictures"), ("Music", "music", "Music"), ("Videos", "video", "Videos")] {
-        let path = home.join(dir);
+    // the user's own folders (`user-dirs.dirs`), named as they are on disk
+    for (d, icon) in [(Dir::Desktop, "monitor"), (Dir::Documents, "file-text"), (Dir::Download, "download"), (Dir::Pictures, "image"), (Dir::Music, "music"), (Dir::Videos, "video")] {
+        let path = userdirs::path(d);
         if path.is_dir() {
-            user.push(Place { name, icon, path });
+            let name = path.file_name().map_or_else(|| d.default_name().to_string(), |n| n.to_string_lossy().into_owned());
+            user.push(Place { name: Box::leak(name.into_boxed_str()), icon, path });
         }
     }
     let system = vec![Place { name: "Recent Files", icon: "clock", path: PathBuf::from(places::RECENT) }, Place { name: "Computer", icon: "laptop", path: PathBuf::from(fsops::COMPUTER) }, Place { name: "Root", icon: "hard-drive", path: PathBuf::from("/") }, Place { name: "Trash", icon: "trash-2", path: fsops::trash_path() }];
@@ -186,7 +188,12 @@ pub(crate) struct FilesApp {
     /// Quick Look is open on the cursor's entry
     pub quick: bool,
     pub quick_scroll: f32,
-    pub previews: quicklook::Previews,
+    /// Ctrl and the wheel in Quick Look (text size, picture size)
+    pub quick_zoom: f32,
+    pub quick_acc: f32,
+    /// Ctrl and the wheel over the list: what is left of a turn that did not yet make a whole step (gallery columns)
+    pub zoom_acc: f32,
+    pub previews: memrium_quicklook::Previews,
     /// (free, total) of the folder's disk, for the status bar
     pub space: Option<(u64, u64)>,
     /// the sidebar's rectangle as last drawn (a folder dropped on its free part becomes a bookmark)
@@ -264,6 +271,9 @@ side_hl: Default::default(),
             tab_rects: Vec::new(),
             quick: false,
             quick_scroll: 0.0,
+            quick_zoom: 1.0,
+            quick_acc: 0.0,
+            zoom_acc: 0.0,
             previews: Default::default(),
             space: None,
             side_rect: [0.0; 4],
@@ -400,7 +410,7 @@ side_hl: Default::default(),
     }
 
     pub fn in_trash(&self) -> bool {
-        self.cwd.starts_with(fsops::trash_path())
+        fsops::in_trash(&self.cwd)
     }
 
     pub fn computer(&self) -> bool {
@@ -741,6 +751,62 @@ side_hl: Default::default(),
     }
 
     /// The preferences changed: keep them (not from a file dialog, which only borrows the look).
+    /// Ctrl and the wheel over the list, as in KDE and Windows: a notch of the wheel is a step to the next size (up =
+    /// bigger). Smooth touchpad scrolling piles up until it makes a whole step.
+    pub fn wheel_zoom(&mut self, scroll: f32) {
+        self.zoom_acc += -scroll;
+        let steps = (self.zoom_acc / NOTCH).trunc();
+        if steps != 0.0 {
+            self.zoom_acc -= steps * NOTCH;
+            for _ in 0..steps.abs() as usize {
+                self.zoom_step(steps.signum() as i32);
+            }
+        }
+    }
+
+    /// One step bigger (`1`) or smaller (`-1`), or back to the usual size (`0`). As in Windows the steps are the kinds
+    /// of view too: from the biggest icons down through the small ones, then the compact list, then the table (and
+    /// back up). The gallery has its columns instead. Kept like the slider in the foot.
+    pub fn zoom_step(&mut self, dir: i32) {
+        /// the sizes of the icons, between the compact list and the biggest
+        const ICONS: [f32; 9] = [40.0, 48.0, 56.0, 64.0, 72.0, 80.0, 96.0, 112.0, 128.0];
+        let usual = FilesPrefs::preset("Dolphin");
+        if self.prefs.view == ViewMode::Gallery {
+            // (bigger tiles are fewer columns)
+            let cols = if dir == 0 { usual.gallery_cols as i32 } else { self.prefs.gallery_cols as i32 - dir };
+            self.prefs.gallery_cols = cols.clamp(gallery::MIN_COLS as i32, gallery::MAX_COLS as i32) as u32;
+            return self.save_prefs();
+        }
+        if dir == 0 {
+            match self.prefs.view {
+                ViewMode::Icons => self.prefs.icon_size = usual.icon_size,
+                _ => self.prefs.row_h = usual.row_h,
+            }
+            return self.save_prefs();
+        }
+        // the ladder, smallest first: the table, the compact list, the icons from small to big
+        let at = match self.prefs.view {
+            ViewMode::Details => 0,
+            ViewMode::Compact => 1,
+            _ => 2 + ICONS.iter().enumerate().min_by(|a, b| (a.1 - self.prefs.icon_size).abs().total_cmp(&(b.1 - self.prefs.icon_size).abs())).map_or(0, |(i, _)| i),
+        };
+        let to = (at as i32 + dir).clamp(0, ICONS.len() as i32 + 1) as usize;
+        if to == at {
+            return;
+        }
+        match to {
+            0 => self.set_view(ViewMode::Details),
+            1 => self.set_view(ViewMode::Compact),
+            n => {
+                if self.prefs.view != ViewMode::Icons {
+                    self.set_view(ViewMode::Icons);
+                }
+                self.prefs.icon_size = ICONS[n - 2];
+            }
+        }
+        self.save_prefs();
+    }
+
     pub fn save_prefs(&mut self) {
         if self.chooser.is_none() {
             let mut p = self.prefs.clone();
@@ -812,7 +878,7 @@ side_hl: Default::default(),
             return;
         }
         let Some(dir) = at.and_then(|p| self.drop_target(p)).or_else(|| (!self.pseudo() && !self.searching()).then(|| self.cwd.clone())) else { return };
-        if dir.starts_with(fsops::trash_path()) {
+        if fsops::in_trash(&dir) {
             // into the Trash means "throw away"
             self.fm.trash_all(&files);
             return self.changed();
@@ -950,7 +1016,10 @@ side_hl: Default::default(),
 
     pub fn toggle_quick(&mut self) {
         self.quick = !self.quick && self.quick_entry().is_some();
-        self.quick_scroll = 0.0;
+        {
+            self.quick_scroll = 0.0;
+            self.quick_zoom = 1.0;
+        }
     }
 
     // ---------------------------------------------------------------- keys
@@ -992,11 +1061,17 @@ side_hl: Default::default(),
                 }
                 Key::Left | Key::Up => {
                     self.move_cursor(-1, false);
-                    self.quick_scroll = 0.0;
+                    {
+            self.quick_scroll = 0.0;
+            self.quick_zoom = 1.0;
+        }
                 }
                 Key::Right | Key::Down => {
                     self.move_cursor(1, false);
-                    self.quick_scroll = 0.0;
+                    {
+            self.quick_scroll = 0.0;
+            self.quick_zoom = 1.0;
+        }
                 }
                 _ => {}
             }
@@ -1060,6 +1135,7 @@ side_hl: Default::default(),
                 't' => self.new_tab(self.cwd.clone()),
                 'w' => self.close_tab(self.tab, host),
                 'a' => self.command(cmd::SELECT_ALL, host),
+                '0' => self.zoom_step(0),
                 'c' => self.command(cmd::COPY, host),
                 'x' => self.command(cmd::CUT, host),
                 'v' => self.command(cmd::PASTE, host),
@@ -1323,11 +1399,16 @@ impl FilesApp {
     }
 }
 
+/// how much wheel scrolling (in the units the window gets) is one notch
+const NOTCH: f32 = 30.0;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (chooser, start) = Chooser::from_args(&args);
     // a file given instead of a folder (a "Show in folder" from another program): its folder opens with it selected
-    let file = if chooser.is_none() { args.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).find(|p| p.is_file()) } else { None };
+    // (`--select <path>` does the same for a folder too: `FileManager1.ShowItems`)
+    let selected = args.iter().position(|a| a == "--select").and_then(|i| args.get(i + 1)).map(PathBuf::from).filter(|p| p.exists());
+    let file = if chooser.is_none() { selected.or_else(|| args.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).find(|p| p.is_file())) } else { None };
     let computer = chooser.is_none() && args.iter().any(|a| a == fsops::COMPUTER);
     let start = if computer { Some(PathBuf::from(fsops::COMPUTER)) } else { start };
     let start = start.or_else(|| file.as_ref().and_then(|f| f.parent().map(|d| d.to_path_buf()))).unwrap_or_else(fsops::home);
